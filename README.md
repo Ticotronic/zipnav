@@ -98,3 +98,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[syntax,dev]"
 ```
 
 Die Oberflächentests laufen mit Textuals Pilot, also ohne echtes Terminal.
+
+## Lizenz
+
+[MIT](LICENSE)
