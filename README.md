@@ -25,9 +25,13 @@ Archiven, etwa einem `.jar` in einem `.zip`.
 **Ubuntu / Debian / Linux Mint** (mit [pipx](https://pipx.pypa.io)):
 
 ```bash
-sudo apt install pipx && pipx ensurepath
-pipx install "zipnav[syntax] @ git+https://github.com/Ticotronic/zipnav"
+sudo apt install pipx git && pipx ensurepath
+pipx install git+https://github.com/Ticotronic/zipnav
+pipx inject zipnav "textual[syntax]"        # Syntax-Highlighting
 ```
+
+Aktualisieren: `pipx reinstall zipnav`. Das holt immer den neuesten Stand von GitHub.
+`pipx upgrade` erkennt neue Commits nur, wenn sich die Versionsnummer geändert hat.
 
 **NixOS / Nix:**
 
