@@ -30,6 +30,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -46,7 +47,8 @@ try:
     from textual.screen import ModalScreen
     from textual.suggester import Suggester
     from textual.widgets import (Button, Checkbox, ContentSwitcher, DataTable, DirectoryTree,
-                                 Footer, Header, Input, Label, OptionList, Static, TextArea)
+                                 Footer, Header, Input, Label, OptionList, ProgressBar, Static,
+                                 TextArea)
     from textual.widgets.option_list import Option
     from textual.widgets.text_area import Selection
     from textual.worker import get_current_worker
@@ -78,6 +80,13 @@ LANGUAGES = {
 
 class ArchiveError(Exception):
     pass
+
+
+class SaveCancelled(ArchiveError):
+    pass
+
+
+Progress = Callable[[str, int, int, str], None]     # (Phase, erledigt, gesamt, Eintrag)
 
 
 def strip_extra(extra: bytes, ids: set[int]) -> bytes:
@@ -325,10 +334,16 @@ class Archive:
         return new
 
     # --- Schreiben ----------------------------------------------------------------------
-    def write_to(self, f) -> None:
+    def write_to(self, f, progress: Progress | None = None,
+                 cancelled: Callable[[], bool] = lambda: False) -> None:
+        total = len(self.entries)
         with zipfile.ZipFile(f, "w", allowZip64=True) as out:
             out.comment = self.comment
-            for name, e in self.entries.items():
+            for done, (name, e) in enumerate(self.entries.items()):
+                if cancelled():
+                    raise SaveCancelled("Speichern abgebrochen")
+                if progress:
+                    progress("Schreibe", done, total, name)
                 if e.child is not None and e.child.dirty:
                     e.data = e.child.to_bytes()
                     touch(e.info)
@@ -340,21 +355,38 @@ class Archive:
         self.write_to(bio)
         return bio.getvalue()
 
-    def save(self, path: str, backup: bool = False) -> None:
+    def save(self, path: str, backup: bool = False, progress: Progress | None = None,
+             cancelled: Callable[[], bool] = lambda: False) -> None:
+        """Schreibt atomar: temporäre Datei, Prüfung aller CRCs, dann Austausch.
+
+        Bricht cancelled() vorher ab, bleibt die Datei auf der Platte unverändert.
+        """
         self._check_writable()
         path = os.path.realpath(path)
         fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp",
                                    dir=os.path.dirname(path))
         try:
             with os.fdopen(fd, "w+b") as f:
-                self.write_to(f)
+                self.write_to(f, progress, cancelled)
                 f.flush()
                 os.fsync(f.fileno())
                 f.seek(0)
                 with zipfile.ZipFile(f) as check:      # CRC aller Einträge prüfen
-                    bad = check.testzip()
-                    if bad is not None:
-                        raise ArchiveError(f"Prüfung des neuen Archivs fehlgeschlagen bei „{bad}“")
+                    infos = check.infolist()
+                    for done, info in enumerate(infos):
+                        if cancelled():
+                            raise SaveCancelled("Speichern abgebrochen")
+                        if progress:
+                            progress("Prüfe", done, len(infos), info.filename)
+                        try:
+                            with check.open(info) as member:
+                                while member.read(1 << 20):
+                                    pass
+                        except Exception as ex:
+                            raise ArchiveError(f"Prüfung des neuen Archivs fehlgeschlagen bei "
+                                               f"„{info.filename}“: {ex}") from None
+                    if progress:
+                        progress("Prüfe", len(infos), len(infos), "")
             if os.path.exists(path):
                 shutil.copymode(path, tmp)
                 if backup:
@@ -1271,6 +1303,37 @@ class PathScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class SaveScreen(ModalScreen[None]):
+    """Fortschritt beim Speichern; Esc bricht ab, ohne die Datei anzutasten."""
+    BINDINGS = [Binding("escape", "cancel", "Abbrechen")]
+
+    def __init__(self, path: str):
+        super().__init__()
+        self.path = path
+        self.cancel_event = threading.Event()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label(Text(f"Speichere {os.path.basename(self.path)} …", style="bold"))
+            yield ProgressBar(total=100, show_eta=False, id="saveprogress")
+            yield Label("", id="savedetail")
+        yield Footer()
+
+    def show_progress(self, phase: str, done: int, total: int, name: str) -> None:
+        if self.cancel_event.is_set():
+            return
+        # Schreiben zählt 80 %, Prüfen 20 %
+        share = done / total if total else 1.0
+        percent = share * 80 if phase == "Schreibe" else 80 + share * 20
+        self.query_one(ProgressBar).update(progress=percent)
+        detail = f"{phase} {done + (phase == 'Schreibe')}/{total}" + (f": {name}" if name else "")
+        self.query_one("#savedetail", Label).update(Text(detail, style="dim"))
+
+    def action_cancel(self) -> None:
+        self.cancel_event.set()
+        self.query_one("#savedetail", Label).update(Text("Wird abgebrochen …", style="bold yellow"))
+
+
 class ReviewScreen(ModalScreen[bool]):
     """Zeigt alle ungespeicherten Änderungen; s oder Strg+S speichert."""
     BINDINGS = [Binding("escape", "cancel", "Zurück"),
@@ -1576,7 +1639,9 @@ class ZipNavApp(App):
     FindBar Input { width: 1fr; }
     #findcount { width: auto; min-width: 12; padding: 1 1; }
     #info { padding: 1 2; }
-    InputScreen, ChoiceScreen { align: center middle; }
+    InputScreen, ChoiceScreen, SaveScreen { align: center middle; }
+    #saveprogress { margin: 1 0; }
+    #saveprogress Bar { width: 1fr; }
     .dialog { width: 70; max-width: 95%; height: auto; border: thick $primary;
               background: $surface; padding: 1 2; }
     .dialog Label { width: 100%; }
@@ -2611,36 +2676,66 @@ class ZipNavApp(App):
         self.push_screen(ReviewScreen(changes, self.path),
                          lambda ok: ok and self.save_now())
 
-    def save_now(self) -> bool:
+    def save_now(self, then_exit: bool = False) -> None:
+        """Speichert im Hintergrund mit Fortschrittsdialog; der Dialog sperrt alle Eingaben."""
         self.commit_editor()
         root = self.root
         if root.read_only:
             self.notify(f"Kann nicht speichern: Archiv {root.read_only_reason}.", severity="error")
-            return False
+            return
         if not root.dirty:
             self.notify("Keine Änderungen.")
-            return True
-        try:
-            root.save(self.path, self.backup)
-        except Exception as ex:
-            self.notify(f"Speichern fehlgeschlagen: {ex}", severity="error", timeout=10)
-            return False
+            if then_exit:
+                self.exit()
+            return
+        screen = SaveScreen(self.path)
+        self.push_screen(screen)
+        last = [0.0]
+
+        def progress(phase: str, done: int, total: int, name: str) -> None:
+            now = time.monotonic()
+            if now - last[0] >= 0.05 or done >= total:     # nicht öfter als 20-mal pro Sekunde
+                last[0] = now
+                self.call_from_thread(screen.show_progress, phase, done, total, name)
+
+        def work() -> None:
+            error: Exception | None = None
+            try:
+                root.save(self.path, self.backup, progress, screen.cancel_event.is_set)
+            except Exception as ex:
+                error = ex
+            self.call_from_thread(self._save_finished, screen, error, then_exit)
+
+        self.run_worker(work, thread=True, exclusive=True, group="save")
+
+    def _save_finished(self, screen: SaveScreen, error: Exception | None, then_exit: bool) -> None:
+        screen.dismiss()
+        if isinstance(error, SaveCancelled):
+            self.notify("Speichern abgebrochen – die Datei auf der Platte ist unverändert.",
+                        severity="warning")
+            return
+        if error is not None:
+            self.notify(f"Speichern fehlgeschlagen: {error}", severity="error", timeout=10)
+            return
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.notify(f"Gespeichert: {self.path}")
         self.refresh_list()
         self.update_status()
-        return True
+        if then_exit:
+            self.exit()
 
     async def action_quit(self) -> None:
+        if isinstance(self.screen, SaveScreen):         # erst fertig speichern lassen
+            return
         self.commit_editor()
         if not self.root.dirty:
             self.exit()
             return
 
         def done(choice: str | None) -> None:
-            if choice == "save" and self.save_now():
-                self.exit()
+            if choice == "save":
+                self.save_now(then_exit=True)
             elif choice == "discard":
                 self.exit()
 

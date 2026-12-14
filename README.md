@@ -21,7 +21,8 @@ Archiven, etwa einem `.jar` in einem `.zip`.
 - **Java-Klassen lesbar:** `.class`-Dateien zeigen Java-Version, Felder und Methoden mit
   Generics, wie `javap -p`, auch ohne installiertes JDK. Enter zeigt den Bytecode über
   `javap -c` (dafür wird ein JDK gebraucht).
-- **Sicheres Speichern:** Das Archiv wird in eine temporäre Datei geschrieben, geprüft und
+- **Sicheres Speichern:** Es läuft im Hintergrund mit Fortschrittsanzeige und lässt sich mit
+  Esc abbrechen, dann bleibt die Datei unverändert. Das Archiv wird in eine temporäre Datei geschrieben, geprüft und
   dann in einem Schritt gegen das Original getauscht. Reihenfolge, Kompressionsart, Rechte,
   Zeitstempel und Kommentare der Einträge bleiben erhalten.
 

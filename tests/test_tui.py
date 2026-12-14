@@ -21,6 +21,12 @@ def run(coro):
     asyncio.run(coro)
 
 
+async def wait_saved(pilot, app):
+    """Speichern läuft im Hintergrund: warten, bis es fertig ist."""
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
 def test_edit_text_keeps_encoding_and_line_endings(sample_zip):
     async def scenario():
         app = ZipNavApp(str(sample_zip))
@@ -40,7 +46,7 @@ def test_edit_text_keeps_encoding_and_line_endings(sample_zip):
             assert type(app.screen).__name__ == "ReviewScreen"
             assert len(app.screen.changes) == 2
             await pilot.press("ctrl+s")
-            await pilot.pause()
+            await wait_saved(pilot, app)
             assert not app.root.dirty
     run(scenario())
     with zipfile.ZipFile(sample_zip) as z:
@@ -67,7 +73,7 @@ def test_nested_jar_edit_and_new_file(sample_zip):
             await pilot.press("ctrl+q")
             await pilot.pause()
             await pilot.press("s")                    # Speichern & beenden
-            await pilot.pause()
+            await wait_saved(pilot, app)
     run(scenario())
     with zipfile.ZipFile(sample_zip) as z:
         inner = zipfile.ZipFile(io.BytesIO(z.read("lib/inner.jar")))
@@ -99,7 +105,7 @@ def test_drop_import_and_replace(sample_zip, tmp_path):
             await pilot.pause()
             app.screen.query_one("#path").value = str(disk / "ersatz.bin")
             await pilot.press("enter", "ctrl+s", "s")
-            await pilot.pause()
+            await wait_saved(pilot, app)
     run(scenario())
     with zipfile.ZipFile(sample_zip) as z:
         assert z.read("a b.txt") == b"gezogen\n"
@@ -200,7 +206,7 @@ def test_find_and_replace_in_editor(tmp_path):
             assert ed.text == "baz foo\r\nbar FOO\r\nfoo\r\n"
             await pilot.press("ctrl+y")
             await pilot.press("ctrl+s", "s")
-            await pilot.pause()
+            await wait_saved(pilot, app)
     run(scenario())
     with zipfile.ZipFile(path) as z:
         assert z.read("a.txt") == b"baz baz\r\nbar baz\r\nbaz\r\n"
@@ -286,7 +292,7 @@ def test_save_clears_undo(sample_zip):
         async with app.run_test(size=(120, 35)) as pilot:
             select(app, "README.md")
             await pilot.press("d", "j", "ctrl+s", "s")
-            await pilot.pause()
+            await wait_saved(pilot, app)
             assert not app.undo_stack and not app.root.dirty
     run(scenario())
 
@@ -369,3 +375,43 @@ def test_class_file_summary_and_javap(tmp_path):
             await pilot.pause()
             assert "Java 17" in str(app.query_one("#infotext").render())
     run(scenario())
+
+
+def test_save_shows_progress_and_can_be_cancelled(sample_zip):
+    import threading
+    import zipnav
+    before = sample_zip.read_bytes()
+    seen = []
+
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        started = threading.Event()
+
+        def slow_save(path, backup, progress, cancelled):
+            progress("Schreibe", 3, 10, "README.md")
+            started.set()
+            while not cancelled():
+                threading.Event().wait(0.01)
+            raise zipnav.SaveCancelled("Speichern abgebrochen")
+
+        async with app.run_test(size=(120, 35)) as pilot:
+            select(app, "README.md")
+            await pilot.press("d", "j")
+            await pilot.pause()
+            app.root.save = slow_save
+            await pilot.press("ctrl+s", "s")
+            while not started.is_set():
+                await pilot.pause(0.02)
+            await pilot.pause(0.1)
+            screen = app.screen
+            seen.append(type(screen).__name__)
+            seen.append(str(screen.query_one("#savedetail").render()))
+            await pilot.press("ctrl+q")                       # während des Speicherns: nichts
+            await pilot.press("escape")
+            await wait_saved(pilot, app)
+            assert type(app.screen).__name__ == "Screen"
+            assert app.root.dirty                             # nichts gespeichert
+            assert "abgebrochen" in list(app._notifications)[-1].message
+    run(scenario())
+    assert seen == ["SaveScreen", "Schreibe 4/10: README.md"]
+    assert sample_zip.read_bytes() == before

@@ -275,3 +275,20 @@ def test_class_detection_and_errors():
     assert zipnav.java_version(52, 0) == "Java 8"
     assert zipnav.java_version(48, 0) == "Java 1.4"
     assert zipnav.java_version(65, 0xFFFF) == "Java 21 (mit Preview-Features)"
+
+
+def test_save_progress_and_cancel(sample_zip):
+    before = sample_zip.read_bytes()
+    arch = Archive.open_path(str(sample_zip))
+    arch.set_data("README.md", b"neu")
+    with pytest.raises(zipnav.SaveCancelled):
+        arch.save(str(sample_zip), cancelled=lambda: True)
+    assert sample_zip.read_bytes() == before
+    assert [p.name for p in sample_zip.parent.iterdir()] == ["sample.zip"]   # keine Reste
+    assert arch.dirty
+    steps = []
+    arch.save(str(sample_zip), progress=lambda *a: steps.append(a))
+    n = len(arch.entries)
+    assert steps[0] == ("Schreibe", 0, n, "mimetype")
+    assert ("Prüfe", n, n, "") == steps[-1]
+    assert not arch.dirty
