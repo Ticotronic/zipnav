@@ -292,3 +292,32 @@ def test_save_progress_and_cancel(sample_zip):
     assert steps[0] == ("Schreibe", 0, n, "mimetype")
     assert ("Prüfe", n, n, "") == steps[-1]
     assert not arch.dirty
+
+
+def test_compare_archives(two_versions):
+    v1, v2 = two_versions
+    a, b = Archive.open_path(str(v1)), Archive.open_path(str(v2))
+    items = {d.chain: (d.kind, d.meta_only) for d in zipnav.compare_archives(a, b)}
+    assert items == {
+        ("alt.txt",): ("entfernt", False),
+        ("bild.bin",): ("geändert", False),
+        ("config/app.yml",): ("geändert", False),
+        ("lib/core.jar", "com/example/Demo.class"): ("geändert", False),
+        ("lib/util.jar",): ("geändert", True),            # nur Zeitstempel im jar
+        ("neu.txt",): ("neu", False),
+    }
+    by_chain = {d.chain: d for d in zipnav.compare_archives(a, b)}
+    text = str(zipnav.diff_item_details(by_chain[("config/app.yml",)]))
+    assert "-port: 8080" in text and "+port: 9090" in text
+    cls = str(zipnav.diff_item_details(by_chain[("lib/core.jar", "com/example/Demo.class")]))
+    assert "-public class com.example.Demo" in cls and "+interface com.example.Demo$Shape" in cls
+    assert "gleich groß" in str(zipnav.diff_item_details(by_chain[("bild.bin",)]))
+    # ungespeicherte Änderungen in A zählen mit, auch in geöffneten verschachtelten Archiven
+    a.set_data("README.md", b"anders\n")
+    e = a.entries["lib/util.jar"]
+    e.child = Archive.from_bytes(a.read("lib/util.jar"), "util.jar")
+    e.child.add_file("extra.txt", b"x")
+    items = {d.chain: d.kind for d in zipnav.compare_archives(a, b)}
+    assert items[("README.md",)] == "geändert"
+    assert items[("lib/util.jar", "extra.txt")] == "entfernt"
+    assert zipnav.compare_archives(b, b) == []

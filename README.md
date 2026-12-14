@@ -18,6 +18,8 @@ Archiven, etwa einem `.jar` in einem `.zip`.
   Dateimanager ins Terminal ziehen.
 - **Rückgängig und Wiederholen** für Löschen, Umbenennen, Ersetzen, Importieren und
   bearbeitete Dateien, bis zum nächsten Speichern.
+- **Zwei Archive vergleichen** (`v` oder `zipnav alt.jar --diff neu.jar`): neue, entfernte und
+  geänderte Dateien, auch in verschachtelten Archiven, mit Diff für Text und `.class`-Dateien.
 - **Java-Klassen lesbar:** `.class`-Dateien zeigen Java-Version, Felder und Methoden mit
   Generics, wie `javap -p`, auch ohne installiertes JDK. Enter zeigt den Bytecode über
   `javap -c` (dafür wird ein JDK gebraucht).
@@ -62,6 +64,10 @@ zipnav app.jar BOOT-INF/classes/application.yml
 zipnav app.war WEB-INF/lib/core.jar/META-INF/MANIFEST.MF
 zipnav app.jar BOOT-INF/classes/application.yml:42     # mit Zeile
 zipnav app.jar/BOOT-INF/classes/application.yml        # Archiv und Pfad in einem
+
+# zwei Versionen vergleichen (auch ein verschachteltes Archiv mit einer Datei):
+zipnav app-1.0.jar --diff app-1.1.jar
+zipnav app.war WEB-INF/lib/core.jar --diff core-neu.jar
 ```
 
 | Taste | Funktion |
@@ -77,6 +83,7 @@ zipnav app.jar/BOOT-INF/classes/application.yml        # Archiv und Pfad in eine
 | Strg+R in der Suchleiste | alle Treffer ersetzen (mit Strg+Z rückgängig) |
 | Strg+S | Änderungen anzeigen; ein zweites Strg+S (oder s) speichert alle Ebenen |
 | c | Änderungen anzeigen, ohne zu speichern |
+| v | das geöffnete Archiv (auch ein verschachteltes) mit einer Datei von der Platte vergleichen; Enter springt zur Datei |
 | Strg+Q, q | beenden (fragt bei ungespeicherten Änderungen) |
 | n / N | neue Datei / neuer Ordner (Pfade wie `conf/app.yml` möglich) |
 | r, F2 | umbenennen oder verschieben |

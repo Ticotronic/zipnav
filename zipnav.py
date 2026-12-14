@@ -34,6 +34,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
 
@@ -975,12 +976,14 @@ def collect_changes(arch: Archive, chain: tuple[str, ...] = ()) -> list[Change]:
 
 
 CHANGE_STYLE = {"neu": ("+", "bold green"), "gelöscht": ("−", "bold red"),
+                "entfernt": ("−", "bold red"),
                 "geändert": ("~", "bold yellow"), "umbenannt": ("→", "bold cyan")}
 
 
 def render_change(c: Change) -> Text:
     sign, style = CHANGE_STYLE[c.kind]
-    t = Text(f"{sign} ", style=style)
+    t = Text()
+    t.append(f"{sign} ", style=style)
     for i, part in enumerate(c.chain):
         if i:
             t.append(" › ", style="dim")
@@ -1005,18 +1008,47 @@ def change_details(c: Change, max_lines: int = 3000) -> Text:
             return t
     try:
         new = c.archive.read(name)
-        old = b"" if c.kind == "neu" else (c.archive.base_bytes(e) or b"")
+        old = None if c.kind == "neu" else (c.archive.base_bytes(e) or b"")
     except Exception as ex:
         return Text(f"Inhalt nicht lesbar: {ex}")
-    old_text, new_text = decode_text(old), decode_text(new)
-    if old_text is None or new_text is None:
-        t.append(f"Binärdatei: {human_size(len(old))} → {human_size(len(new))}" if c.kind != "neu"
-                 else f"Neue Binärdatei, {human_size(len(new))}")
+    t.append_text(content_diff(old, new, name, "vorher", "nachher", max_lines))
+    return t
+
+
+def content_lines(data: bytes, name: str) -> list[str] | None:
+    """Vergleichbare Zeilen: Text, bei .class-Dateien die lesbare Zusammenfassung."""
+    if looks_like_class(name, data[:8]):
+        try:
+            return render_class(parse_class(data)).plain.splitlines()
+        except Exception:
+            return None
+    decoded = decode_text(data)
+    return decoded[0].splitlines() if decoded else None
+
+
+def content_diff(old: bytes | None, new: bytes | None, name: str, old_label: str,
+                 new_label: str, max_lines: int = 3000) -> Text:
+    """Farbiges Diff zweier Fassungen; None heißt: diese Fassung gibt es nicht."""
+    t = Text()
+    old_lines = [] if old is None else content_lines(old, name)
+    new_lines = [] if new is None else content_lines(new, name)
+    if old_lines is None or new_lines is None:
+        if old is None:
+            t.append(f"Neue Binärdatei, {human_size(len(new))}")
+        elif new is None:
+            t.append(f"Binärdatei, {human_size(len(old))}")
+        elif len(old) == len(new):
+            t.append(f"Binärdatei, gleich groß ({human_size(len(new))}), Inhalt unterschiedlich")
+        else:
+            t.append(f"Binärdatei: {human_size(len(old))} → {human_size(len(new))}")
         return t
-    diff = list(difflib.unified_diff(old_text[0].splitlines(), new_text[0].splitlines(),
-                                     "vorher", "nachher", lineterm="", n=3))
+    if looks_like_class(name, (new or old or b"")[:8]):
+        t.append("Vergleich der Klassen-Zusammenfassung (Bytecode nicht verglichen)\n\n",
+                 style="dim")
+    diff = list(difflib.unified_diff(old_lines, new_lines, old_label, new_label,
+                                     lineterm="", n=3))
     if not diff:
-        t.append("Nur Zeilenenden oder Zeichenkodierung geändert.")
+        t.append("Nur Zeilenenden, Zeichenkodierung oder Bytecode geändert.")
         return t
     for line in diff[:max_lines]:
         style = ("bold" if line.startswith(("+++", "---")) else
@@ -1026,6 +1058,101 @@ def change_details(c: Change, max_lines: int = 3000) -> Text:
         t.append(line + "\n", style=style)
     if len(diff) > max_lines:
         t.append(f"… {len(diff) - max_lines} weitere Zeilen", style="dim")
+    return t
+
+
+# --- Zwei Archive vergleichen ------------------------------------------------------------
+
+@dataclass
+class DiffItem:
+    kind: str                   # neu (nur in B), entfernt (nur in A), geändert
+    chain: tuple[str, ...]      # Pfad, durch verschachtelte Archive hindurch
+    a: Archive | None           # Archiv auf Seite A, das den Eintrag enthält
+    b: Archive | None
+    meta_only: bool = False     # verschachteltes Archiv mit gleichem Inhalt, andere Metadaten
+
+
+def entry_fingerprint(arch: Archive, name: str) -> tuple[int, int] | None:
+    """(Größe, CRC) des Inhalts; None, wenn nur ein geöffnetes, geändertes Archiv es weiß."""
+    e = arch.entries[name]
+    if e.child is not None and e.child.dirty:
+        return None
+    if e.data is not None:
+        return len(e.data), zlib.crc32(e.data)
+    if e.src is not None:
+        return e.src.file_size, e.src.CRC
+    return 0, 0
+
+
+def nested_archive(arch: Archive, name: str) -> Archive | None:
+    e = arch.entries[name]
+    if e.child is not None:
+        return e.child
+    try:
+        if is_zip_magic(arch.head(name, 4)):
+            return Archive.from_bytes(arch.read(name), basename(name))
+    except Exception:
+        pass
+    return None
+
+
+def compare_archives(a: Archive, b: Archive, chain: tuple[str, ...] = (),
+                     cancelled: Callable[[], bool] = lambda: False) -> list[DiffItem]:
+    """Unterschiede von A nach B, auch in verschachtelten Archiven. Ordner zählen nicht."""
+    files_a = {n for n, e in a.entries.items() if not e.is_dir}
+    files_b = {n for n, e in b.entries.items() if not e.is_dir}
+    out: list[DiffItem] = []
+    for name in sorted(files_a | files_b, key=str.lower):
+        if cancelled():
+            break
+        path = chain + (name,)
+        if name not in files_b:
+            out.append(DiffItem("entfernt", path, a, None))
+            continue
+        if name not in files_a:
+            out.append(DiffItem("neu", path, None, b))
+            continue
+        fa = entry_fingerprint(a, name)
+        if fa is not None and fa == entry_fingerprint(b, name):
+            continue
+        inner_a, inner_b = nested_archive(a, name), nested_archive(b, name)
+        if inner_a is not None and inner_b is not None:
+            inner = compare_archives(inner_a, inner_b, path, cancelled)
+            out.extend(inner or [DiffItem("geändert", path, a, b, meta_only=True)])
+            continue
+        out.append(DiffItem("geändert", path, a, b))
+    return out
+
+
+def render_diff_item(d: DiffItem) -> Text:
+    sign, style = CHANGE_STYLE[d.kind]
+    t = Text()
+    t.append(f"{sign} ", style=style)
+    for i, part in enumerate(d.chain):
+        if i:
+            t.append(" › ", style="dim")
+        t.append(part, style="magenta" if i < len(d.chain) - 1 else "")
+    if d.meta_only:
+        t.append("   (nur Metadaten)", style="dim")
+    return t
+
+
+def diff_item_details(d: DiffItem) -> Text:
+    if d.meta_only:
+        return Text("Inhalt gleich. Nur Metadaten des Archivs unterscheiden sich, z. B. "
+                    "Zeitstempel, Reihenfolge oder Kompression der Einträge.")
+    name = d.chain[-1]
+    try:
+        old = d.a.read(name) if d.a is not None else None
+        new = d.b.read(name) if d.b is not None else None
+    except Exception as ex:
+        return Text(f"Inhalt nicht lesbar: {ex}")
+    t = Text()
+    if d.kind == "neu":
+        t.append("Nur in B.\n\n", style="bold")
+    elif d.kind == "entfernt":
+        t.append("Nur in A.\n\n", style="bold")
+    t.append_text(content_diff(old, new, name, "A", "B"))
     return t
 
 
@@ -1385,6 +1512,86 @@ class ReviewScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class CompareScreen(ModalScreen[tuple[str, ...] | None]):
+    """Unterschiede zwischen dem geöffneten Archiv (A) und einer Datei von der Platte (B)."""
+    BINDINGS = [Binding("escape", "cancel", "Schließen")]
+
+    def __init__(self, a: Archive, a_label: str, b_path: str):
+        super().__init__()
+        self.a, self.a_label, self.b_path = a, a_label, b_path
+        self.items: list[DiffItem] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog review"):
+            yield Label(Text("Archive vergleichen", style="bold"))
+            legend = Text()
+            legend.append("A: ", style="bold")
+            legend.append(self.a_label + (" (mit ungespeicherten Änderungen)" if self.a.dirty
+                                          else ""))
+            legend.append("\nB: ", style="bold")
+            legend.append(self.b_path)
+            yield Label(legend)
+            yield Label(Text("Vergleiche …", style="dim"), id="cmpstatus")
+            with Horizontal(id="cmpbody"):
+                yield OptionList(id="diffs")
+                with VerticalScroll(id="cmpbox"):
+                    yield Static(id="cmpdiff")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#diffs", OptionList).focus()
+        self.run_worker(self._compare, thread=True, exclusive=True, group="compare")
+
+    def _compare(self) -> None:
+        worker = get_current_worker()
+        try:
+            b = Archive.open_path(self.b_path)
+            if b.zf is None:
+                raise ArchiveError("Datei gibt es nicht")
+            items = compare_archives(self.a, b, cancelled=lambda: worker.is_cancelled)
+        except Exception as ex:
+            if not worker.is_cancelled:
+                self.app.call_from_thread(self._failed, ex)
+            return
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._done, items)
+
+    def _failed(self, ex: Exception) -> None:
+        self.query_one("#cmpstatus", Label).update(
+            Text(f"B lässt sich nicht öffnen: {ex}", style="bold red"))
+
+    def _done(self, items: list[DiffItem]) -> None:
+        self.items = items
+        counts: dict[str, int] = {}
+        for d in items:
+            counts[d.kind] = counts.get(d.kind, 0) + 1
+        summary = ", ".join(f"{n} {kind}" for kind, n in counts.items())
+        self.query_one("#cmpstatus", Label).update(
+            Text(f"Von A nach B: {summary}. Enter springt zur Datei in A." if items
+                 else "Keine Unterschiede im Inhalt.", style="dim"))
+        diffs = self.query_one("#diffs", OptionList)
+        diffs.add_options([Option(render_diff_item(d)) for d in items])
+        if items:
+            diffs.highlighted = 0
+
+    @on(OptionList.OptionHighlighted, "#diffs")
+    def _show(self, event: OptionList.OptionHighlighted) -> None:
+        self.query_one("#cmpdiff", Static).update(diff_item_details(self.items[event.option_index]))
+        self.query_one("#cmpbox").scroll_home(animate=False)
+
+    @on(OptionList.OptionSelected, "#diffs")
+    def _selected(self, event: OptionList.OptionSelected) -> None:
+        d = self.items[event.option_index]
+        if d.a is None:
+            self.notify("Nur in B – im geöffneten Archiv gibt es die Datei nicht.")
+            return
+        self.dismiss(d.chain)
+
+    def action_cancel(self) -> None:
+        self.workers.cancel_group(self, "compare")
+        self.dismiss(None)
+
+
 class SearchScreen(ModalScreen[Hit | None]):
     """Sucht im ganzen Archiv; Enter auf einem Treffer springt dorthin."""
     MAX_HITS = 2000
@@ -1537,6 +1744,7 @@ class FileList(DataTable):
         Binding("d,delete", "app.delete", "Löschen"),
         Binding("u,ctrl+z", "app.undo", "Rückgängig"),
         Binding("c", "app.review", "Änderungen"),
+        Binding("v", "app.compare", "Vergleichen"),
         Binding("i", "app.import", "Import"),
         Binding("x", "app.export", "Export"),
         Binding("R", "app.replace", "Ersetzen"),
@@ -1657,6 +1865,9 @@ class ZipNavApp(App):
     .review { width: 95%; height: 90%; }
     #reviewbody { height: 1fr; margin-top: 1; }
     #changes { width: 2fr; }
+    #cmpbody { height: 1fr; margin-top: 1; }
+    #diffs { width: 2fr; }
+    #cmpbox { width: 3fr; border-left: tall $panel; padding: 0 1; }
     #diffbox { width: 3fr; border-left: tall $panel; padding: 0 1; }
     """
     BINDINGS = [
@@ -1664,11 +1875,13 @@ class ZipNavApp(App):
         Binding("ctrl+q", "quit", "Beenden", priority=True),
     ]
 
-    def __init__(self, path: str, backup: bool = False, start: str | None = None):
+    def __init__(self, path: str, backup: bool = False, start: str | None = None,
+                 compare_with: str | None = None):
         super().__init__()
         self.path = path
         self.backup = backup
         self.start = start
+        self.compare_with = compare_with
         self.levels = [Level(Archive.open_path(path))]
         self.cur: Buffer | None = None
         self.shown: tuple[int, str | None] | None = None
@@ -1743,6 +1956,8 @@ class ZipNavApp(App):
                 self.notify(f"„{self.start}“ gibt es im Archiv nicht.", severity="warning")
             else:
                 self.open_location(*found)
+        if self.compare_with:
+            self.open_compare(self.compare_with)
 
     # --- Liste --------------------------------------------------------------------------
     def current_key(self) -> str | None:
@@ -2133,6 +2348,29 @@ class ZipNavApp(App):
         for k in list(self.marks):
             self._set_mark(k, False)
         self.update_crumbs()
+
+    # --- Archive vergleichen -----------------------------------------------------------
+    def action_compare(self) -> None:
+        self.commit_editor()
+        self.push_screen(PathScreen("Vergleichen mit …",
+                                    f"Archiv auf der Platte wählen. Es wird mit „{self.arch.label}“ "
+                                    "verglichen, so wie es gerade ist, also mit ungespeicherten "
+                                    "Änderungen.", self.start_dir()),
+                         lambda p: p and self.open_compare(p))
+
+    def open_compare(self, other: str) -> None:
+        if not os.path.isfile(other):
+            self.notify(f"„{other}“ ist keine Datei.", severity="error")
+            return
+        self.last_dir = os.path.dirname(os.path.abspath(other))
+        level_chain = tuple(lvl.entry for lvl in self.levels[1:])
+        a_label = " › ".join((self.root.label,) + level_chain)
+
+        def done(chain: tuple[str, ...] | None) -> None:
+            if chain:
+                self.open_location(level_chain + chain)
+
+        self.push_screen(CompareScreen(self.arch, a_label, os.path.abspath(other)), done)
 
     # --- Rückgängig / Wiederholen ------------------------------------------------------
     def location(self) -> tuple[tuple[str, ...], str]:
@@ -2753,6 +2991,8 @@ def main() -> None:
     ap.add_argument("pfad", nargs="?", help="Datei oder Ordner im Archiv, der gleich geöffnet "
                     "wird, auch in verschachtelten Archiven (z. B. lib/x.jar/META-INF/MANIFEST.MF); "
                     "mit :ZEILE springt der Editor zur Zeile")
+    ap.add_argument("-d", "--diff", metavar="ANDERES", help="gleich mit dem Archiv ANDERES "
+                    "vergleichen (bei PFAD in einem verschachtelten Archiv: mit diesem)")
     ap.add_argument("-b", "--backup", action="store_true",
                     help="vor dem Speichern eine Sicherung ARCHIV.bak anlegen")
     args = ap.parse_args()
@@ -2762,7 +3002,7 @@ def main() -> None:
     if os.path.isdir(archive):
         sys.exit(f"zipnav: {archive} ist ein Verzeichnis")
     try:
-        app = ZipNavApp(archive, args.backup, start)
+        app = ZipNavApp(archive, args.backup, start, args.diff)
     except (zipfile.BadZipFile, OSError) as ex:
         sys.exit(f"zipnav: {archive}: {ex}")
     app.run()

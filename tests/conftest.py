@@ -30,3 +30,37 @@ def sample_zip(tmp_path):
         z.writestr("bin/blob.bin", bytes(range(256)))
         z.writestr(zipfile.ZipInfo("empty/"), b"")
     return path
+
+
+@pytest.fixture
+def two_versions(tmp_path):
+    """Zwei Fassungen eines Archivs: v1 und v2 mit typischen Unterschieden."""
+    from java_classes import CLASSES
+
+    def jar(classes, stamp):
+        bio = io.BytesIO()
+        with zipfile.ZipFile(bio, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in classes.items():
+                z.writestr(zipfile.ZipInfo(name, stamp), data)
+        return bio.getvalue()
+
+    demo = CLASSES["com/example/Demo.class"]
+    shape = CLASSES["com/example/Demo$Shape.class"]
+    v1, v2 = tmp_path / "app-1.0.zip", tmp_path / "app-1.1.zip"
+    with zipfile.ZipFile(v1, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("config/app.yml", "port: 8080\nname: app\n")
+        z.writestr("README.md", "Version 1.0\n")
+        z.writestr("alt.txt", "weg damit\n")
+        z.writestr("lib/core.jar", jar({"com/example/Demo.class": demo}, (2020, 1, 1, 0, 0, 0)))
+        z.writestr("lib/util.jar", jar({"com/example/Demo$Shape.class": shape},
+                                       (2020, 1, 1, 0, 0, 0)))
+        z.writestr("bild.bin", bytes(100))
+    with zipfile.ZipFile(v2, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("config/app.yml", "port: 9090\nname: app\n")
+        z.writestr("README.md", "Version 1.0\n")
+        z.writestr("neu.txt", "hallo\n")
+        z.writestr("lib/core.jar", jar({"com/example/Demo.class": shape}, (2021, 1, 1, 0, 0, 0)))
+        z.writestr("lib/util.jar", jar({"com/example/Demo$Shape.class": shape},
+                                       (2022, 6, 1, 0, 0, 0)))
+        z.writestr("bild.bin", bytes(99) + b"x")
+    return v1, v2

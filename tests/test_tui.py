@@ -415,3 +415,34 @@ def test_save_shows_progress_and_can_be_cancelled(sample_zip):
     run(scenario())
     assert seen == ["SaveScreen", "Schreibe 4/10: README.md"]
     assert sample_zip.read_bytes() == before
+
+
+def test_compare_screen_and_jump(two_versions):
+    v1, v2 = two_versions
+
+    async def scenario():
+        app = ZipNavApp(str(v1), compare_with=str(v2))
+        async with app.run_test(size=(140, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            screen = app.screen
+            assert type(screen).__name__ == "CompareScreen"
+            assert len(screen.items) == 6
+            assert "1 entfernt" in str(screen.query_one("#cmpstatus").render())
+            core = next(i for i, d in enumerate(screen.items) if d.chain[0] == "lib/core.jar")
+            screen.query_one("#diffs").highlighted = core
+            await pilot.pause()
+            assert "interface com.example.Demo$Shape" in str(screen.query_one("#cmpdiff").render())
+            await pilot.press("enter")                     # zur Klasse im jar springen
+            await pilot.pause()
+            assert [lvl.entry for lvl in app.levels] == [None, "lib/core.jar"]
+            assert app.current_key() == "com/example/Demo.class"
+
+            await pilot.press("v")                         # im jar: mit einer Datei vergleichen
+            await pilot.pause()
+            app.screen.query_one("#path").value = str(v2)
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "A: app-1.0.zip › lib/core.jar" in str(app.screen.query("Label")[1].render())
+    run(scenario())
