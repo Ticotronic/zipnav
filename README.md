@@ -16,6 +16,8 @@ Archiven, etwa einem `.jar` in einem `.zip`.
 - **Austausch mit der Platte:** Dateien und Ordner importieren, Einträge durch Dateien
   ersetzen (z. B. Binaries) und exportieren. Dateien lassen sich auch per Drag & Drop aus dem
   Dateimanager ins Terminal ziehen.
+- **Rückgängig und Wiederholen** für Löschen, Umbenennen, Ersetzen, Importieren und
+  bearbeitete Dateien, bis zum nächsten Speichern.
 - **Sicheres Speichern:** Das Archiv wird in eine temporäre Datei geschrieben, geprüft und
   dann in einem Schritt gegen das Original getauscht. Reihenfolge, Kompressionsart, Rechte,
   Zeitstempel und Kommentare der Einträge bleiben erhalten.
@@ -75,6 +77,7 @@ zipnav app.jar/BOOT-INF/classes/application.yml        # Archiv und Pfad in eine
 | n / N | neue Datei / neuer Ordner (Pfade wie `conf/app.yml` möglich) |
 | r, F2 | umbenennen oder verschieben |
 | d, Entf | löschen |
+| u, Strg+Z / Strg+Y | in der Liste: letzte Änderung rückgängig machen / wiederholen |
 | i | Datei oder Ordner von der Platte importieren |
 | R | markierte Datei durch eine Datei von der Platte ersetzen |
 | x | markierte Datei oder Ordner auf die Platte exportieren |

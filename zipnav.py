@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import copy
+import dataclasses
 import difflib
 import io
 import os
@@ -1146,6 +1148,8 @@ class FileList(DataTable):
         Binding("slash", "app.filter", "Filter"),
         Binding("s,ctrl+f", "app.search", "Suchen"),
         Binding("c", "app.review", "Änderungen"),
+        Binding("u,ctrl+z", "app.undo", "Rückgängig"),
+        Binding("ctrl+y", "app.redo", "Wiederholen", show=False),
         Binding("question_mark,f1", "app.show_help_panel", "Hilfe"),
         Binding("q", "app.quit", "Beenden", show=False),
     ]
@@ -1191,6 +1195,22 @@ class Buffer:
     original: str
     encoding: str
     bom: bytes
+    where: tuple[tuple[str, ...], str] = ((), "")   # Ort der Datei (Archivkette, Ordner)
+
+
+@dataclass
+class UndoStep:
+    """Schnappschuss eines Archivs vor einer Änderung."""
+    archive: Archive
+    entries: dict[str, Entry]
+    structure_dirty: bool
+    label: str
+    where: tuple[tuple[str, ...], str]
+
+
+def snapshot(arch: Archive, label: str, where) -> UndoStep:
+    entries = {n: dataclasses.replace(e, info=copy.copy(e.info)) for n, e in arch.entries.items()}
+    return UndoStep(arch, entries, arch.structure_dirty, label, where)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1251,6 +1271,8 @@ class ZipNavApp(App):
         self.last_dir: str | None = None
         self.search_state: tuple[str, bool, bool] = ("", False, False)
         self.find_origin: tuple[int, int] = (0, 0)
+        self.undo_stack: list[UndoStep] = []
+        self.redo_stack: list[UndoStep] = []
 
     # --- Bequemlichkeiten ---------------------------------------------------------------
     @property
@@ -1455,7 +1477,7 @@ class ZipNavApp(App):
                            + hexdump(data[:512]))
             return
         text, enc, bom = decoded
-        self.cur = Buffer(arch, key, text, enc, bom)
+        self.cur = Buffer(arch, key, text, enc, bom, self.location())
         ed = self.editor
         ed.load_text(text)
         lang = LANGUAGES.get(os.path.splitext(key)[1].lower())
@@ -1504,6 +1526,7 @@ class ZipNavApp(App):
                         "– die Datei wird als UTF-8 gespeichert.", severity="warning")
             c.encoding, c.bom = "utf-8", b""
             data = text.encode("utf-8")
+        self.record(f"Bearbeitung von „{basename(c.name)}“", c.archive, c.where)
         c.archive.set_data(c.name, data)
         c.original = text
         self.mark_row(c)
@@ -1598,6 +1621,50 @@ class ZipNavApp(App):
                 self.open_location(hit.chain, hit.line, hit.col, hit.length)
 
         self.push_screen(SearchScreen(self.root, query, case, regex), done)
+
+    # --- Rückgängig / Wiederholen ------------------------------------------------------
+    def location(self) -> tuple[tuple[str, ...], str]:
+        return tuple(lvl.entry for lvl in self.levels[1:]), self.prefix
+
+    def record(self, label: str, arch: Archive | None = None, where=None) -> None:
+        """Merkt sich den Zustand eines Archivs vor einer Änderung."""
+        arch = arch or self.arch
+        if arch.read_only:
+            return
+        if where is None:
+            where = self.location() if arch is self.arch else ((), "")
+        self.undo_stack.append(snapshot(arch, label, where))
+        del self.undo_stack[:-200]
+        self.redo_stack.clear()
+
+    def drop_failed_record(self) -> None:
+        if self.undo_stack:
+            self.undo_stack.pop()
+
+    def _restore(self, source: list[UndoStep], target: list[UndoStep], done: str,
+                 empty: str) -> None:
+        self.commit_editor()             # offene Bearbeitung zählt als eigener Schritt
+        if not source:
+            self.notify(empty)
+            return
+        step = source.pop()
+        target.append(snapshot(step.archive, step.label, step.where))
+        step.archive.entries = step.entries
+        step.archive.structure_dirty = step.structure_dirty
+        self.cur, self.shown = None, None
+        chain, prefix = step.where
+        if not self.open_location(chain + (prefix,)):
+            del self.levels[1:]
+            self.prefix = ""
+            self.refresh_list(force=True)
+        self.update_status()
+        self.notify(f"{done}: {step.label}")
+
+    def action_undo(self) -> None:
+        self._restore(self.undo_stack, self.redo_stack, "Rückgängig", "Nichts rückgängig zu machen.")
+
+    def action_redo(self) -> None:
+        self._restore(self.redo_stack, self.undo_stack, "Wiederholt", "Nichts zu wiederholen.")
 
     # --- Suchen und Ersetzen im Editor -------------------------------------------------
     def editor_active(self) -> bool:
@@ -1781,11 +1848,13 @@ class ZipNavApp(App):
             return
         try:
             path = resolve(self.prefix, name)
+            self.record(f"Neu: „{basename(path)}“")
             if is_dir:
                 self.arch.add_dir(path)
             else:
                 self.arch.add_file(path)
         except ArchiveError as ex:
+            self.drop_failed_record()
             self.notify(str(ex), severity="error")
             return
         self.reset_filter()
@@ -1802,9 +1871,11 @@ class ZipNavApp(App):
             if not name or name == basename(key):
                 return
             self.commit_editor()
+            self.record(f"Umbenennen von „{basename(key)}“")
             try:
                 new = self.arch.rename(key, resolve(self.prefix, name))
             except ArchiveError as ex:
+                self.drop_failed_record()
                 self.notify(str(ex), severity="error")
                 return
             self.cur, self.shown = None, None
@@ -1831,6 +1902,7 @@ class ZipNavApp(App):
                     (self.cur.name == key or self.cur.name.startswith(key)):
                 self.cur = None
             self.shown = None
+            self.record(f"Löschen von „{basename(key)}“")
             self.arch.delete(key)
             self.refresh_list(index=row)
 
@@ -1865,6 +1937,7 @@ class ZipNavApp(App):
             if choice != "yes":
                 return
             self.commit_editor()
+            self.record(f"Import ({plural(len(files), 'Datei', 'Dateien')})", arch)
             try:
                 apply_import(arch, files, dirs)
             except (ArchiveError, OSError) as ex:
@@ -1923,6 +1996,7 @@ class ZipNavApp(App):
             self.last_dir = os.path.dirname(p)
             self.commit_editor()
             self.cur = None
+            self.record(f"Ersetzen von „{basename(key)}“")
             self.arch.set_data(key, data)
             self.refresh_list(select=key, force=True)
             self.notify(f"„{basename(key)}“ ersetzt ({human_size(len(data))}).")
@@ -2000,6 +2074,7 @@ class ZipNavApp(App):
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
         if new != data:
+            self.record(f"Externe Bearbeitung von „{basename(key)}“", arch)
             arch.set_data(key, new)
             self.refresh_list(select=key, force=True)
             self.notify(f"„{basename(key)}“ übernommen.")
@@ -2041,6 +2116,8 @@ class ZipNavApp(App):
         except Exception as ex:
             self.notify(f"Speichern fehlgeschlagen: {ex}", severity="error", timeout=10)
             return False
+        self.undo_stack.clear()
+        self.redo_stack.clear()
         self.notify(f"Gespeichert: {self.path}")
         self.refresh_list()
         self.update_status()

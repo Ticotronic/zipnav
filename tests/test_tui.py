@@ -229,3 +229,63 @@ def test_start_path_not_found_opens_root(sample_zip):
             assert app.prefix == "" and len(app.levels) == 1
             assert any("gibtsnicht" in n.message for n in app._notifications)
     run(scenario())
+
+
+def test_undo_redo_structure_and_edits(sample_zip):
+    before = {n: zipfile.ZipFile(sample_zip).read(n) for n in zipfile.ZipFile(sample_zip).namelist()}
+
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(120, 35)) as pilot:
+            select(app, "src/")
+            await pilot.press("d", "j")                         # 1. Ordner löschen
+            await pilot.pause()
+            select(app, "README.md")
+            await pilot.press("r")
+            await pilot.pause()
+            app.screen.query_one("Input").value = "LIESMICH.md"
+            await pilot.press("enter")                          # 2. umbenennen
+            await pilot.pause()
+            await pilot.press("enter", *"neu ", "escape")       # 3. bearbeiten
+            await pilot.press("left")                           # (Bearbeitung übernehmen)
+            await pilot.pause()
+            select(app, "lib/")
+            await pilot.press("enter")
+            await pilot.pause()
+            select(app, "lib/inner.jar")
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("n", *"x.txt", "enter")           # 4. neue Datei im jar
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.root.dirty and len(app.undo_stack) == 4
+
+            await pilot.press("u")                              # 4 zurück: Datei im jar weg
+            await pilot.pause()
+            assert [lvl.entry for lvl in app.levels] == [None, "lib/inner.jar"]
+            assert "x.txt" not in app.arch.entries
+            await pilot.press("u")                              # 3 zurück: Text wieder alt
+            await pilot.pause()
+            assert app.root.read("LIESMICH.md") == before["README.md"]
+            await pilot.press("ctrl+y")                         # 3 wiederholen
+            await pilot.pause()
+            assert app.root.read("LIESMICH.md").startswith(b"neu ")
+            await pilot.press("u", "u", "u")                    # 3, 2, 1 zurück
+            await pilot.pause()
+            assert set(app.root.entries) == set(before)
+            assert not app.root.dirty                           # wieder wie geöffnet
+            await pilot.press("u")
+            await pilot.pause()
+            assert app._notifications and "Nichts" in list(app._notifications)[-1].message
+    run(scenario())
+
+
+def test_save_clears_undo(sample_zip):
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(120, 35)) as pilot:
+            select(app, "README.md")
+            await pilot.press("d", "j", "ctrl+s", "s")
+            await pilot.pause()
+            assert not app.undo_stack and not app.root.dirty
+    run(scenario())
