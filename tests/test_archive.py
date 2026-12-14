@@ -181,3 +181,31 @@ def test_search_finds_text_names_and_nested(sample_zip):
     assert (hits[0].line, hits[0].length) == (1, 10)
     with pytest.raises(ArchiveError):
         zipnav.make_matcher("(", regex=True)
+
+
+def test_collect_changes(sample_zip):
+    arch = Archive.open_path(str(sample_zip))
+    assert zipnav.collect_changes(arch) == []
+    arch.set_data("README.md", b"neu")
+    arch.add_file("neu.txt", b"x")
+    arch.delete("bin/blob.bin")
+    arch.rename("src/Main.java", "src/App.java")
+    e = arch.entries["lib/inner.jar"]
+    e.child = Archive.from_bytes(arch.read("lib/inner.jar"), "inner.jar")
+    e.child.set_data("app.properties", b"greeting=servus\n")
+    kinds = {c.chain: (c.kind, c.old_name) for c in zipnav.collect_changes(arch)}
+    assert kinds == {
+        ("README.md",): ("geändert", None),
+        ("neu.txt",): ("neu", None),
+        ("bin/blob.bin",): ("gelöscht", None),
+        ("src/App.java",): ("umbenannt", "src/Main.java"),
+        ("lib/inner.jar", "app.properties"): ("geändert", None),
+    }
+    nested = next(c for c in zipnav.collect_changes(arch) if c.chain[0] == "lib/inner.jar")
+    assert "+greeting=servus" in str(zipnav.change_details(nested))
+    arch.save(str(sample_zip))
+    assert zipnav.collect_changes(arch) == []
+    arch.set_data("README.md", b"neu")                 # gleicher Inhalt wie gespeichert
+    assert zipnav.collect_changes(arch) == []
+    arch.set_data("README.md", b"anders")
+    assert [c.kind for c in zipnav.collect_changes(arch)] == ["geändert"]

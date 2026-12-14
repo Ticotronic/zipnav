@@ -37,6 +37,10 @@ def test_edit_text_keeps_encoding_and_line_endings(sample_zip):
             app.editor.insert(" €", (0, 5))
             await pilot.press("ctrl+s")
             await pilot.pause()
+            assert type(app.screen).__name__ == "ReviewScreen"
+            assert len(app.screen.changes) == 2
+            await pilot.press("ctrl+s")
+            await pilot.pause()
             assert not app.root.dirty
     run(scenario())
     with zipfile.ZipFile(sample_zip) as z:
@@ -94,7 +98,7 @@ def test_drop_import_and_replace(sample_zip, tmp_path):
             await pilot.press("R")
             await pilot.pause()
             app.screen.query_one("#path").value = str(disk / "ersatz.bin")
-            await pilot.press("enter", "ctrl+s")
+            await pilot.press("enter", "ctrl+s", "s")
             await pilot.pause()
     run(scenario())
     with zipfile.ZipFile(sample_zip) as z:
@@ -135,3 +139,24 @@ def test_search_jumps_into_nested_archive(sample_zip):
             await pilot.pause()
             assert app.screen.query_one("#query").value == "hallo"
     run(scenario())
+
+
+def test_review_lists_changes_and_escape_does_not_save(sample_zip):
+    before = sample_zip.read_bytes()
+
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(120, 35)) as pilot:
+            select(app, "README.md")
+            await pilot.pause()
+            await pilot.press("enter", *"X", "escape", "c")
+            await pilot.pause()
+            screen = app.screen
+            assert [c.kind for c in screen.changes] == ["geändert"]
+            diff = str(screen.query_one("#diff").render())
+            assert "-# Titel" in diff and "+X# Titel" in diff
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.root.dirty
+    run(scenario())
+    assert sample_zip.read_bytes() == before

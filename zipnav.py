@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import difflib
 import io
 import os
 import re
@@ -115,6 +116,8 @@ class Entry:
     data: bytes | None = None              # geänderter Inhalt
     child: "Archive | None" = None         # geöffnetes verschachteltes Archiv
     dirty: bool = False
+    base_name: str | None = None           # Name beim Öffnen/letzten Speichern (None = neu)
+    base_data: bytes | None = None         # Inhalt beim letzten Speichern (None = aus src lesen)
 
     @property
     def is_dir(self) -> bool:
@@ -135,6 +138,7 @@ class Archive:
         self.comment = b""
         self.structure_dirty = False
         self.read_only_reason: str | None = None
+        self.base_names: set[str] = set()      # Einträge beim Öffnen/letzten Speichern
         if zf is None:
             return
         self.comment = zf.comment
@@ -147,7 +151,9 @@ class Archive:
         elif any(i.compress_type not in SUPPORTED_COMPRESSION for i in infos):
             self.read_only_reason = "nutzt eine nicht unterstützte Kompression"
         for i in infos:
-            self.entries[i.filename] = Entry(info=clone_info(i, i.filename), src=i)
+            self.entries[i.filename] = Entry(info=clone_info(i, i.filename), src=i,
+                                             base_name=i.filename)
+        self.base_names = set(names)
 
     @classmethod
     def open_path(cls, path: str) -> "Archive":
@@ -171,11 +177,24 @@ class Archive:
             e.dirty or (e.child is not None and e.child.dirty) for e in self.entries.values())
 
     def mark_clean(self) -> None:
+        """Der aktuelle Stand wird zum neuen Ausgangsstand (nach dem Speichern)."""
         self.structure_dirty = False
-        for e in self.entries.values():
+        self.base_names = set(self.entries)
+        for name, e in self.entries.items():
             e.dirty = False
+            e.base_name = name
+            if e.data is not None:
+                e.base_data = e.data
             if e.child is not None:
                 e.child.mark_clean()
+
+    def base_bytes(self, e: Entry) -> bytes | None:
+        """Inhalt eines Eintrags im Ausgangsstand."""
+        if e.base_data is not None:
+            return e.base_data
+        if e.src is not None and not e.is_dir:
+            return self.zf.read(e.src)
+        return None
 
     def _check_writable(self) -> None:
         if self.read_only:
@@ -544,6 +563,105 @@ def dir_of(name: str) -> str:
 
 
 @dataclass
+class Change:
+    kind: str                   # neu, gelöscht, geändert, umbenannt
+    chain: tuple[str, ...]      # Pfad durch verschachtelte Archive bis zum Eintrag
+    archive: Archive
+    entry: Entry | None = None  # None bei gelöschten Einträgen
+    old_name: str | None = None # bei umbenannten Einträgen
+    modified: bool = False      # Inhalt geändert (auch bei umbenannten)
+
+
+def collect_changes(arch: Archive, chain: tuple[str, ...] = ()) -> list[Change]:
+    """Vergleicht ein Archiv (rekursiv) mit seinem Stand beim Öffnen bzw. letzten Speichern."""
+    out: list[Change] = []
+    present: set[str] = set()
+    for name, e in arch.entries.items():
+        path = chain + (name,)
+        if e.base_name is None:
+            if e.is_dir and any(b.startswith(name) for b in arch.base_names):
+                continue     # Ordner gab es schon (nur nicht als eigener Eintrag)
+            out.append(Change("neu", path, arch, e))
+            continue
+        present.add(e.base_name)
+        renamed = e.base_name != name
+        if e.child is not None and e.child.dirty:
+            if renamed:
+                out.append(Change("umbenannt", path, arch, e, e.base_name))
+            out.extend(collect_changes(e.child, path))
+            continue
+        modified = False
+        if e.data is not None and not e.is_dir and e.data is not e.base_data:
+            try:
+                modified = e.data != arch.base_bytes(e)
+            except Exception:
+                modified = True
+        if renamed:
+            out.append(Change("umbenannt", path, arch, e, e.base_name, modified))
+        elif modified:
+            out.append(Change("geändert", path, arch, e, modified=True))
+    for gone in arch.base_names - present:
+        out.append(Change("gelöscht", chain + (gone,), arch))
+    out.sort(key=lambda c: [p.lower() for p in c.chain])
+    return out
+
+
+CHANGE_STYLE = {"neu": ("+", "bold green"), "gelöscht": ("−", "bold red"),
+                "geändert": ("~", "bold yellow"), "umbenannt": ("→", "bold cyan")}
+
+
+def render_change(c: Change) -> Text:
+    sign, style = CHANGE_STYLE[c.kind]
+    t = Text(f"{sign} ", style=style)
+    for i, part in enumerate(c.chain):
+        if i:
+            t.append(" › ", style="dim")
+        t.append(part, style="magenta" if i < len(c.chain) - 1 else "")
+    if c.kind == "umbenannt":
+        t.append(f"   (vorher {c.old_name}{', Inhalt geändert' if c.modified else ''})", style="dim")
+    return t
+
+
+def change_details(c: Change, max_lines: int = 3000) -> Text:
+    """Beschreibung bzw. Diff einer Änderung."""
+    t = Text()
+    name = c.chain[-1]
+    if c.kind == "gelöscht":
+        return Text(f"„{name}“ wird aus dem Archiv entfernt.")
+    e = c.entry
+    if e.is_dir:
+        return Text("Neuer Ordner." if c.kind == "neu" else f"Ordner umbenannt: {c.old_name} → {name}")
+    if c.kind == "umbenannt":
+        t.append(f"Umbenannt: {c.old_name} → {name}\n\n")
+        if not c.modified:
+            return t
+    try:
+        new = c.archive.read(name)
+        old = b"" if c.kind == "neu" else (c.archive.base_bytes(e) or b"")
+    except Exception as ex:
+        return Text(f"Inhalt nicht lesbar: {ex}")
+    old_text, new_text = decode_text(old), decode_text(new)
+    if old_text is None or new_text is None:
+        t.append(f"Binärdatei: {human_size(len(old))} → {human_size(len(new))}" if c.kind != "neu"
+                 else f"Neue Binärdatei, {human_size(len(new))}")
+        return t
+    diff = list(difflib.unified_diff(old_text[0].splitlines(), new_text[0].splitlines(),
+                                     "vorher", "nachher", lineterm="", n=3))
+    if not diff:
+        t.append("Nur Zeilenenden oder Zeichenkodierung geändert.")
+        return t
+    for line in diff[:max_lines]:
+        style = ("bold" if line.startswith(("+++", "---")) else
+                 "green" if line.startswith("+") else
+                 "red" if line.startswith("-") else
+                 "cyan" if line.startswith("@@") else "")
+        t.append(line + "\n", style=style)
+    if len(diff) > max_lines:
+        t.append(f"… {len(diff) - max_lines} weitere Zeilen", style="dim")
+    return t
+
+
+@dataclass
 class Hit:
     chain: tuple[str, ...]      # Einträge von der Wurzel bis zur Datei, verschachtelte Archive dazwischen
     line: int | None            # 0-basiert; None = Treffer im Dateinamen
@@ -640,7 +758,7 @@ class ChoiceScreen(ModalScreen[str | None]):
             yield Label(Text(self._question))
             with Horizontal(classes="buttons"):
                 for cid, label, variant, key in self._choices:
-                    yield Button(f"{label} [{key}]", id=f"choice-{cid}", variant=variant)
+                    yield Button(Text(f"{label} [{key}]"), id=f"choice-{cid}", variant=variant)
 
     def on_mount(self) -> None:
         self.query(Button).first().focus()
@@ -760,6 +878,57 @@ class PathScreen(ModalScreen[str | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class ReviewScreen(ModalScreen[bool]):
+    """Zeigt alle ungespeicherten Änderungen; s oder Strg+S speichert."""
+    BINDINGS = [Binding("escape", "cancel", "Zurück"),
+                Binding("s", "save", "Speichern")]
+
+    def __init__(self, changes: list[Change], path: str):
+        super().__init__()
+        self.changes, self.path = changes, path
+
+    def compose(self) -> ComposeResult:
+        counts: dict[str, int] = {}
+        for c in self.changes:
+            counts[c.kind] = counts.get(c.kind, 0) + 1
+        summary = ", ".join(f"{n} {kind}" for kind, n in counts.items()) or \
+            "Keine inhaltlichen Änderungen (nur bearbeitet und wieder zurückgesetzt)."
+        with Vertical(classes="dialog review"):
+            yield Label(Text(f"Änderungen in {os.path.basename(self.path)}", style="bold"))
+            yield Label(Text(summary, style="dim"))
+            with Horizontal(id="reviewbody"):
+                yield OptionList(*[Option(render_change(c)) for c in self.changes], id="changes")
+                with VerticalScroll(id="diffbox"):
+                    yield Static(id="diff")
+            with Horizontal(classes="buttons"):
+                yield Button(Text("Speichern [s]"), id="save", variant="primary")
+                yield Button(Text("Zurück [Esc]"), id="back")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        changes = self.query_one("#changes", OptionList)
+        changes.focus()
+        if self.changes:
+            changes.highlighted = 0
+        else:
+            self.query_one("#save", Button).focus()
+
+    @on(OptionList.OptionHighlighted, "#changes")
+    def _show(self, event: OptionList.OptionHighlighted) -> None:
+        self.query_one("#diff", Static).update(change_details(self.changes[event.option_index]))
+        self.query_one("#diffbox").scroll_home(animate=False)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(event.button.id == "save")
+
+    def action_save(self) -> None:
+        self.dismiss(True)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
 
 
 class SearchScreen(ModalScreen[Hit | None]):
@@ -920,6 +1089,7 @@ class FileList(DataTable):
         Binding("e", "app.external_edit", "$EDITOR"),
         Binding("slash", "app.filter", "Filter"),
         Binding("s,ctrl+f", "app.search", "Suchen"),
+        Binding("c", "app.review", "Änderungen"),
         Binding("question_mark,f1", "app.show_help_panel", "Hilfe"),
         Binding("q", "app.quit", "Beenden", show=False),
     ]
@@ -980,6 +1150,10 @@ class ZipNavApp(App):
     #searchrow Checkbox { width: auto; }
     #searchstatus { height: 1; margin: 1 0 0 1; }
     #results { height: 1fr; }
+    .review { width: 95%; height: 90%; }
+    #reviewbody { height: 1fr; margin-top: 1; }
+    #changes { width: 2fr; }
+    #diffbox { width: 3fr; border-left: tall $panel; padding: 0 1; }
     """
     BINDINGS = [
         Binding("ctrl+s", "save", "Speichern", priority=True),
@@ -1608,7 +1782,29 @@ class ZipNavApp(App):
             self.notify(f"„{basename(key)}“ übernommen.")
 
     # --- Speichern / Beenden ------------------------------------------------------------
-    def action_save(self) -> bool:
+    def action_save(self) -> None:
+        """Strg+S: zeigt die Änderungen; ein zweites Strg+S (oder s) speichert."""
+        if isinstance(self.screen, ReviewScreen):
+            self.screen.action_save()
+            return
+        if len(self.screen_stack) > 1:          # in anderen Dialogen ignorieren
+            return
+        self.action_review()
+
+    def action_review(self) -> None:
+        self.commit_editor()
+        if not self.root.dirty:
+            self.notify("Keine Änderungen.")
+            return
+        if self.root.read_only:
+            self.notify(f"Kann nicht speichern: Archiv {self.root.read_only_reason}.",
+                        severity="error")
+            return
+        changes = collect_changes(self.root)
+        self.push_screen(ReviewScreen(changes, self.path),
+                         lambda ok: ok and self.save_now())
+
+    def save_now(self) -> bool:
         self.commit_editor()
         root = self.root
         if root.read_only:
@@ -1634,7 +1830,7 @@ class ZipNavApp(App):
             return
 
         def done(choice: str | None) -> None:
-            if choice == "save" and self.action_save():
+            if choice == "save" and self.save_now():
                 self.exit()
             elif choice == "discard":
                 self.exit()

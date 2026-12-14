@@ -10,6 +10,8 @@ Archiven, etwa einem `.jar` in einem `.zip`.
   cp1252/Latin-1) und Zeilenenden (CRLF/LF) jeder Datei bleiben erhalten.
 - **Inhaltssuche** über das ganze Archiv, auch in verschachtelten Archiven, wahlweise mit
   Groß/klein und regulären Ausdrücken. Enter auf einem Treffer springt direkt zur Zeile.
+- **Änderungsübersicht vor dem Speichern:** Strg+S zeigt zuerst, was neu, gelöscht, geändert
+  oder umbenannt ist (auch in verschachtelten Archiven), mit Diff für Textdateien.
 - **Austausch mit der Platte:** Dateien und Ordner importieren, Einträge durch Dateien
   ersetzen (z. B. Binaries) und exportieren. Dateien lassen sich auch per Drag & Drop aus dem
   Dateimanager ins Terminal ziehen.
@@ -51,7 +53,8 @@ zipnav -b archiv.zip    # vor dem Speichern archiv.zip.bak anlegen
 | Enter, → (l) | Ordner/Archiv öffnen bzw. in den Editor springen |
 | ←, Backspace (h) | eine Ebene hoch |
 | Esc | aus dem Editor zurück in die Liste |
-| Strg+S | Archiv speichern (alle Ebenen) |
+| Strg+S | Änderungen anzeigen; ein zweites Strg+S (oder s) speichert alle Ebenen |
+| c | Änderungen anzeigen, ohne zu speichern |
 | Strg+Q, q | beenden (fragt bei ungespeicherten Änderungen) |
 | n / N | neue Datei / neuer Ordner (Pfade wie `conf/app.yml` möglich) |
 | r, F2 | umbenennen oder verschieben |
