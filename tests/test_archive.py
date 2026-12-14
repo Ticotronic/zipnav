@@ -209,3 +209,29 @@ def test_collect_changes(sample_zip):
     assert zipnav.collect_changes(arch) == []
     arch.set_data("README.md", b"anders")
     assert [c.kind for c in zipnav.collect_changes(arch)] == ["geändert"]
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("", (("",), None)),
+    ("docs", (("docs/",), None)),
+    ("/docs/", (("docs/",), None)),
+    ("README.md", (("README.md",), None)),
+    ("README.md:2", (("README.md",), 1)),
+    ("lib/inner.jar", (("lib/inner.jar", ""), None)),
+    ("lib/inner.jar/META-INF", (("lib/inner.jar", "META-INF/"), None)),
+    ("lib/inner.jar/app.properties:1", (("lib/inner.jar", "app.properties"), 0)),
+    ("gibtsnicht.txt", None),
+    ("README.md/innen", None),
+    ("docs:3", None),
+])
+def test_resolve_start(sample_zip, path, expected):
+    arch = Archive.open_path(str(sample_zip))
+    assert zipnav.resolve_start(arch, path) == expected
+
+
+def test_split_archive_arg(sample_zip, tmp_path):
+    assert zipnav.split_archive_arg(str(sample_zip)) == (str(sample_zip), None)
+    assert zipnav.split_archive_arg(f"{sample_zip}/lib/inner.jar/app.properties:3") == \
+        (str(sample_zip), "lib/inner.jar/app.properties:3")
+    neu = str(tmp_path / "neu.zip")
+    assert zipnav.split_archive_arg(neu) == (neu, None)

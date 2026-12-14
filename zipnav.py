@@ -2,7 +2,8 @@
 """zipnav – eine TUI, um ZIP-Archive wie Ordner zu durchsuchen und Textdateien darin zu bearbeiten.
 
 Aufruf:
-    zipnav ARCHIV.zip [--backup]
+    zipnav ARCHIV.zip [PFAD[:ZEILE]] [--backup]
+    zipnav ARCHIV.zip/PFAD[:ZEILE]
 
 Verschachtelte Archive (.jar, .war, .zip in .zip, .docx, …) öffnet man mit Enter wie einen Ordner.
 Dateien und Ordner lassen sich von der Platte importieren (i oder per Drag & Drop ins Terminal),
@@ -661,6 +662,61 @@ def change_details(c: Change, max_lines: int = 3000) -> Text:
     return t
 
 
+def resolve_inner_path(arch: Archive, path: str) -> tuple[str, ...] | None:
+    """Löst einen Pfad im Archiv auf, auch durch verschachtelte Archive hindurch.
+
+    Liefert die Kette für open_location: Einträge der verschachtelten Archive, zuletzt die
+    Datei, den Ordner („…/“) oder „“ für die Wurzel des letzten Archivs. None = nicht gefunden.
+    """
+    parts = [p for p in path.strip().split("/") if p not in ("", ".")]
+    if not parts:
+        return ("",)
+    for i in range(1, len(parts) + 1):
+        cand = "/".join(parts[:i])
+        e = arch.entries.get(cand)
+        if e is not None and not e.is_dir:
+            rest = "/".join(parts[i:])
+            child = e.child
+            if child is None:
+                try:
+                    if not is_zip_magic(arch.head(cand, 4)):
+                        return (cand,) if not rest else None
+                    child = e.child = Archive.from_bytes(arch.read(cand), basename(cand))
+                except Exception:
+                    return None
+            sub = resolve_inner_path(child, rest)
+            return (cand,) + sub if sub is not None else None
+        if not any(n.startswith(cand + "/") for n in arch.entries):
+            return None
+    return ("/".join(parts) + "/",)
+
+
+def resolve_start(arch: Archive, path: str) -> tuple[tuple[str, ...], int | None] | None:
+    """Wie resolve_inner_path, versteht zusätzlich „PFAD:ZEILE“ (Zeile ab 1)."""
+    chain = resolve_inner_path(arch, path)
+    if chain is not None:
+        return chain, None
+    m = re.fullmatch(r"(.*):(\d+)", path.strip())
+    if m:
+        chain = resolve_inner_path(arch, m.group(1))
+        if chain is not None and chain[-1] and not chain[-1].endswith("/"):
+            return chain, max(int(m.group(2)) - 1, 0)
+    return None
+
+
+def split_archive_arg(arg: str) -> tuple[str, str | None]:
+    """„app.jar/BOOT-INF/x.yml“ → („app.jar“, „BOOT-INF/x.yml“), wenn app.jar eine Datei ist."""
+    if os.path.exists(arg):
+        return arg, None
+    head, tail = arg, ""
+    while head and head != os.sep:
+        head, part = os.path.split(head)
+        tail = part + ("/" + tail if tail else "")
+        if os.path.isfile(head):
+            return head, tail
+    return arg, None
+
+
 @dataclass
 class Hit:
     chain: tuple[str, ...]      # Einträge von der Wurzel bis zur Datei, verschachtelte Archive dazwischen
@@ -1183,10 +1239,11 @@ class ZipNavApp(App):
         Binding("ctrl+q", "quit", "Beenden", priority=True),
     ]
 
-    def __init__(self, path: str, backup: bool = False):
+    def __init__(self, path: str, backup: bool = False, start: str | None = None):
         super().__init__()
         self.path = path
         self.backup = backup
+        self.start = start
         self.levels = [Level(Archive.open_path(path))]
         self.cur: Buffer | None = None
         self.shown: tuple[int, str | None] | None = None
@@ -1248,6 +1305,12 @@ class ZipNavApp(App):
             self.notify("Neues Archiv – es wird beim ersten Speichern angelegt.")
         if self.root.read_only:
             self.notify(f"Nur lesen: Archiv {self.root.read_only_reason}.", severity="warning")
+        if self.start:
+            found = resolve_start(self.root, self.start)
+            if found is None:
+                self.notify(f"„{self.start}“ gibt es im Archiv nicht.", severity="warning")
+            else:
+                self.open_location(*found)
 
     # --- Liste --------------------------------------------------------------------------
     def current_key(self) -> str | None:
@@ -1505,13 +1568,13 @@ class ZipNavApp(App):
                 lvl.prefix = dir_of(name)
                 self.levels.append(Level(e.child, entry=name))
             target = chain[-1]
-            if not target.endswith("/") and target not in self.arch.entries:
+            if target and not target.endswith("/") and target not in self.arch.entries:
                 raise KeyError(target)
         except Exception as ex:
             self.notify(f"„{'/'.join(chain)}“ nicht gefunden ({ex}).", severity="error")
             self.refresh_list()
             return False
-        if target.endswith("/"):
+        if not target or target.endswith("/"):
             self.prefix = target
             self.refresh_list(index=1)
             return True
@@ -1521,6 +1584,7 @@ class ZipNavApp(App):
             ed = self.editor
             line = min(line, ed.document.line_count - 1)
             ed.focus()
+            col = min(col, len(ed.document.get_line(line)))
             ed.selection = Selection((line, col), (line, col + length))
             ed.scroll_cursor_visible(center=True)
         return True
@@ -2004,16 +2068,22 @@ def main() -> None:
     ap = argparse.ArgumentParser(prog="zipnav", description="ZIP-Archive in einer TUI durchsuchen "
                                  "und Textdateien darin bearbeiten.")
     ap.add_argument("archive", help="ZIP-Datei (auch .jar, .war, .docx, …); existiert sie nicht, "
-                    "wird sie beim Speichern angelegt")
+                    "wird sie beim Speichern angelegt. Auch als ARCHIV/PFAD möglich")
+    ap.add_argument("pfad", nargs="?", help="Datei oder Ordner im Archiv, der gleich geöffnet "
+                    "wird, auch in verschachtelten Archiven (z. B. lib/x.jar/META-INF/MANIFEST.MF); "
+                    "mit :ZEILE springt der Editor zur Zeile")
     ap.add_argument("-b", "--backup", action="store_true",
                     help="vor dem Speichern eine Sicherung ARCHIV.bak anlegen")
     args = ap.parse_args()
-    if os.path.isdir(args.archive):
-        sys.exit(f"zipnav: {args.archive} ist ein Verzeichnis")
+    archive, start = args.archive, args.pfad
+    if start is None:
+        archive, start = split_archive_arg(archive)
+    if os.path.isdir(archive):
+        sys.exit(f"zipnav: {archive} ist ein Verzeichnis")
     try:
-        app = ZipNavApp(args.archive, args.backup)
+        app = ZipNavApp(archive, args.backup, start)
     except (zipfile.BadZipFile, OSError) as ex:
-        sys.exit(f"zipnav: {args.archive}: {ex}")
+        sys.exit(f"zipnav: {archive}: {ex}")
     app.run()
 
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zipnav"
-version = "0.2.0"
+version = "0.3.0"
 description = "TUI zum Durchsuchen und Bearbeiten von ZIP-Archiven (auch verschachtelt)"
 readme = "README.md"
 requires-python = ">=3.10"

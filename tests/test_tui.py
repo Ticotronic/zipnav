@@ -204,3 +204,28 @@ def test_find_and_replace_in_editor(tmp_path):
     run(scenario())
     with zipfile.ZipFile(path) as z:
         assert z.read("a.txt") == b"baz baz\r\nbar baz\r\nbaz\r\n"
+
+
+def test_start_path_opens_nested_file_at_line(sample_zip):
+    async def scenario():
+        app = ZipNavApp(str(sample_zip), start="lib/inner.jar/META-INF/MANIFEST.MF:1")
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause()
+            assert [lvl.entry for lvl in app.levels] == [None, "lib/inner.jar"]
+            assert app.prefix == "META-INF/"
+            assert app.cur.name == "META-INF/MANIFEST.MF"
+            assert app.focused is app.editor and app.editor.cursor_location == (0, 0)
+            await pilot.press("escape", "left", "left")      # zurück: Wurzel des jars, dann lib/
+            await pilot.pause()
+            assert len(app.levels) == 1 and app.prefix == "lib/"
+    run(scenario())
+
+
+def test_start_path_not_found_opens_root(sample_zip):
+    async def scenario():
+        app = ZipNavApp(str(sample_zip), start="gibtsnicht")
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause()
+            assert app.prefix == "" and len(app.levels) == 1
+            assert any("gibtsnicht" in n.message for n in app._notifications)
+    run(scenario())

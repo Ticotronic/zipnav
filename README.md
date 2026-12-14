@@ -46,6 +46,12 @@ Als Paket in einer eigenen Flake:
 ```bash
 zipnav archiv.zip       # öffnen; existiert die Datei nicht, wird sie beim Speichern angelegt
 zipnav -b archiv.zip    # vor dem Speichern archiv.zip.bak anlegen
+
+# direkt an eine Stelle springen, auch durch verschachtelte Archive:
+zipnav app.jar BOOT-INF/classes/application.yml
+zipnav app.war WEB-INF/lib/core.jar/META-INF/MANIFEST.MF
+zipnav app.jar BOOT-INF/classes/application.yml:42     # mit Zeile
+zipnav app.jar/BOOT-INF/classes/application.yml        # Archiv und Pfad in einem
 ```
 
 | Taste | Funktion |
