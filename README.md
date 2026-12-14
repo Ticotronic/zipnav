@@ -18,6 +18,9 @@ Archiven, etwa einem `.jar` in einem `.zip`.
   Dateimanager ins Terminal ziehen.
 - **Rückgängig und Wiederholen** für Löschen, Umbenennen, Ersetzen, Importieren und
   bearbeitete Dateien, bis zum nächsten Speichern.
+- **Java-Klassen lesbar:** `.class`-Dateien zeigen Java-Version, Felder und Methoden mit
+  Generics, wie `javap -p`, auch ohne installiertes JDK. Enter zeigt den Bytecode über
+  `javap -c` (dafür wird ein JDK gebraucht).
 - **Sicheres Speichern:** Das Archiv wird in eine temporäre Datei geschrieben, geprüft und
   dann in einem Schritt gegen das Original getauscht. Reihenfolge, Kompressionsart, Rechte,
   Zeitstempel und Kommentare der Einträge bleiben erhalten.
@@ -83,6 +86,7 @@ zipnav app.jar/BOOT-INF/classes/application.yml        # Archiv und Pfad in eine
 | R | markierte Datei durch eine Datei von der Platte ersetzen |
 | x | markierte Datei oder Ordner auf die Platte exportieren |
 | e | im externen Editor (`$VISUAL`/`$EDITOR`) öffnen |
+| Enter auf `.class` | Bytecode mit `javap -c -p` anzeigen; nochmal Enter zurück zur Übersicht |
 | / | Liste filtern |
 | s, Strg+F | im ganzen Archiv suchen (Dateinamen und Inhalte) |
 | ?, F1 | alle Tasten anzeigen |

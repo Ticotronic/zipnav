@@ -235,3 +235,43 @@ def test_split_archive_arg(sample_zip, tmp_path):
         (str(sample_zip), "lib/inner.jar/app.properties:3")
     neu = str(tmp_path / "neu.zip")
     assert zipnav.split_archive_arg(neu) == (neu, None)
+
+
+def test_render_class_like_javap():
+    from java_classes import CLASSES
+    demo = zipnav.render_class(zipnav.parse_class(CLASSES["com/example/Demo.class"])).plain
+    for line in [
+        "public class com.example.Demo implements java.io.Serializable, Comparable<com.example.Demo>",
+        "Java 17 · Klassenformat 61.0 · Quelle: Demo.java",
+        "  protected long[][] grid",
+        "  protected java.util.Map<String, java.util.List<Integer>> index",
+        "  public Demo()",
+        "  private Demo(int)",
+        "  public static void main(String...)",
+        "  public synchronized java.util.List<String> names(boolean, char)",
+        "  public <T extends Comparable<T>> T max(java.util.List<? extends T>) "
+        "throws java.io.IOException",
+        "  static {}",
+        "(1 vom Compiler erzeugte Methode ausgeblendet)",
+    ]:
+        assert line in demo, line
+    assert "compareTo(Object)" not in demo                     # Bridge-Methode ausgeblendet
+    shape = zipnav.render_class(zipnav.parse_class(CLASSES["com/example/Demo$Shape.class"])).plain
+    assert shape.startswith("interface com.example.Demo$Shape extends Comparable<com.example.Demo$Shape>")
+    color = zipnav.render_class(zipnav.parse_class(CLASSES["com/example/Demo$Color.class"])).plain
+    assert color.startswith("enum com.example.Demo$Color")
+    assert "$VALUES" not in color                              # synthetisches Feld ausgeblendet
+
+
+def test_class_detection_and_errors():
+    from java_classes import CLASSES
+    data = CLASSES["com/example/Demo.class"]
+    assert zipnav.looks_like_class("x.class", data[:8])
+    assert zipnav.looks_like_class("ohne_endung", data[:8])
+    assert not zipnav.looks_like_class("x.class", b"PK\x03\x04....")
+    assert not zipnav.looks_like_class("fat-binary", b"\xca\xfe\xba\xbe\x00\x00\x00\x02")
+    with pytest.raises(Exception):
+        zipnav.parse_class(data[:50])
+    assert zipnav.java_version(52, 0) == "Java 8"
+    assert zipnav.java_version(48, 0) == "Java 1.4"
+    assert zipnav.java_version(65, 0xFFFF) == "Java 21 (mit Preview-Features)"

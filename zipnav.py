@@ -33,7 +33,7 @@ import tempfile
 import time
 import urllib.parse
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Iterator
 
 try:
@@ -404,6 +404,339 @@ def decode_text(data: bytes) -> tuple[str, str, bytes] | None:
         return data.decode("cp1252"), "cp1252", b""
     except UnicodeDecodeError:
         return data.decode("latin-1"), "latin-1", b""
+
+
+# --- Java-Klassendateien -------------------------------------------------------------------
+
+_PRIMS = {"B": "byte", "C": "char", "D": "double", "F": "float", "I": "int", "J": "long",
+          "S": "short", "Z": "boolean", "V": "void"}
+_CLASS_FLAGS = [(0x0001, "public"), (0x0010, "final"), (0x0400, "abstract")]
+_FIELD_FLAGS = [(0x0001, "public"), (0x0002, "private"), (0x0004, "protected"), (0x0008, "static"),
+                (0x0010, "final"), (0x0040, "volatile"), (0x0080, "transient")]
+_METHOD_FLAGS = [(0x0001, "public"), (0x0002, "private"), (0x0004, "protected"),
+                 (0x0008, "static"), (0x0010, "final"), (0x0020, "synchronized"),
+                 (0x0100, "native"), (0x0400, "abstract"), (0x0800, "strictfp")]
+ACC_INTERFACE, ACC_ANNOTATION, ACC_ENUM, ACC_MODULE = 0x0200, 0x2000, 0x4000, 0x8000
+ACC_SYNTHETIC, ACC_BRIDGE, ACC_VARARGS = 0x1000, 0x0040, 0x0080
+
+
+@dataclass
+class Member:
+    access: int
+    name: str
+    descriptor: str
+    signature: str | None = None
+    exceptions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ClassFile:
+    major: int
+    minor: int
+    access: int
+    name: str
+    super_name: str | None
+    interfaces: list[str]
+    fields: list[Member]
+    methods: list[Member]
+    signature: str | None = None
+    source: str | None = None
+
+
+def looks_like_class(name: str, head: bytes) -> bool:
+    if head[:4] != b"\xca\xfe\xba\xbe" or len(head) < 8:
+        return False
+    return name.lower().endswith(".class") or 45 <= int.from_bytes(head[6:8], "big") < 100
+
+
+def parse_class(data: bytes) -> ClassFile:
+    """Liest Kopf, Felder und Methoden einer .class-Datei (ohne Bytecode)."""
+    pos = 0
+
+    def take(fmt: str):
+        nonlocal pos
+        values = struct.unpack_from(">" + fmt, data, pos)
+        pos += struct.calcsize(">" + fmt)
+        return values[0] if len(values) == 1 else values
+
+    def raw(n: int) -> bytes:
+        nonlocal pos
+        if pos + n > len(data):
+            raise ValueError("Datei zu kurz")
+        pos += n
+        return data[pos - n:pos]
+
+    if take("I") != 0xCAFEBABE:
+        raise ValueError("keine Klassendatei")
+    minor, major = take("HH")
+    count = take("H")
+    cp: list = [None] * count
+    i = 1
+    while i < count:
+        tag = take("B")
+        if tag == 1:
+            cp[i] = raw(take("H")).decode("utf-8", "replace")
+        elif tag in (7, 8, 16, 19, 20):
+            cp[i] = ("ref", take("H"))
+        elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+            raw(4)
+        elif tag in (5, 6):
+            raw(8)
+            i += 1
+        elif tag == 15:
+            raw(3)
+        else:
+            raise ValueError(f"unbekannter Konstantentyp {tag}")
+        i += 1
+
+    def utf(idx: int) -> str:
+        value = cp[idx]
+        if not isinstance(value, str):
+            raise ValueError("ungültiger Konstantenverweis")
+        return value
+
+    def cls(idx: int) -> str | None:
+        return utf(cp[idx][1]).replace("/", ".") if idx else None
+
+    def attributes() -> dict[str, bytes]:
+        return {utf(take("H")): raw(take("I")) for _ in range(take("H"))}
+
+    def members() -> list[Member]:
+        out = []
+        for _ in range(take("H")):
+            acc, name_idx, desc_idx = take("HHH")
+            m = Member(acc, utf(name_idx), utf(desc_idx))
+            attrs = attributes()
+            if "Signature" in attrs:
+                m.signature = utf(struct.unpack(">H", attrs["Signature"][:2])[0])
+            if "Exceptions" in attrs:
+                ex = attrs["Exceptions"]
+                m.exceptions = [cls(struct.unpack_from(">H", ex, 2 + 2 * k)[0])
+                                for k in range(struct.unpack(">H", ex[:2])[0])]
+            out.append(m)
+        return out
+
+    access = take("H")
+    name, super_name = cls(take("H")), cls(take("H"))
+    interfaces = [cls(take("H")) for _ in range(take("H"))]
+    fields, methods = members(), members()
+    attrs = attributes()
+    cf = ClassFile(major, minor, access, name, super_name, interfaces, fields, methods)
+    if "Signature" in attrs:
+        cf.signature = utf(struct.unpack(">H", attrs["Signature"][:2])[0])
+    if "SourceFile" in attrs:
+        cf.source = utf(struct.unpack(">H", attrs["SourceFile"][:2])[0])
+    return cf
+
+
+def short_type(name: str) -> str:
+    """java.lang.String → String (nur direkt in java.lang)."""
+    rest = name[len("java.lang."):]
+    return rest if name.startswith("java.lang.") and "." not in rest else name
+
+
+class _Sig:
+    """Liest Deskriptoren und generische Signaturen (JVMS 4.7.9.1)."""
+
+    def __init__(self, s: str):
+        self.s, self.i = s, 0
+
+    def peek(self) -> str:
+        return self.s[self.i] if self.i < len(self.s) else ""
+
+    def take(self, expected: str | None = None) -> str:
+        ch = self.peek()
+        if not ch or (expected and ch != expected):
+            raise ValueError(f"Signatur: „{expected}“ erwartet in {self.s!r}")
+        self.i += 1
+        return ch
+
+    def ident(self, stops: str) -> str:
+        j = self.i
+        while j < len(self.s) and self.s[j] not in stops:
+            j += 1
+        out, self.i = self.s[self.i:j], j
+        return out
+
+    def type_params(self) -> str:
+        if self.peek() != "<":
+            return ""
+        self.take("<")
+        params = []
+        while self.peek() != ">":
+            name, bounds = self.ident(":"), []
+            while self.peek() == ":":
+                self.take(":")
+                if self.peek() not in (":", ">") and self.peek():
+                    bounds.append(self.field_type())
+            bounds = [b for b in bounds if b != "Object"]
+            params.append(name + (" extends " + " & ".join(bounds) if bounds else ""))
+        self.take(">")
+        return "<" + ", ".join(params) + ">"
+
+    def type(self) -> str:
+        if self.peek() in _PRIMS:
+            return _PRIMS[self.take()]
+        return self.field_type()
+
+    def field_type(self) -> str:
+        c = self.take()
+        if c == "L":
+            return self.class_type()
+        if c == "T":
+            name = self.ident(";")
+            self.take(";")
+            return name
+        if c == "[":
+            return self.type() + "[]"
+        raise ValueError(f"Signatur: unerwartet „{c}“ in {self.s!r}")
+
+    def class_type(self) -> str:
+        out = short_type(self.ident("<.;").replace("/", "."))
+        while True:
+            if self.peek() == "<":
+                out += self.type_args()
+            if self.take() == ";":
+                return out
+            out += "." + self.ident("<.;")
+
+    def type_args(self) -> str:
+        self.take("<")
+        args = []
+        while self.peek() != ">":
+            c = self.peek()
+            if c == "*":
+                self.take()
+                args.append("?")
+            elif c in "+-":
+                self.take()
+                args.append(("? extends " if c == "+" else "? super ") + self.field_type())
+            else:
+                args.append(self.field_type())
+        self.take(">")
+        return "<" + ", ".join(args) + ">"
+
+    def method(self) -> tuple[str, list[str], str, list[str]]:
+        tparams = self.type_params()
+        self.take("(")
+        params = []
+        while self.peek() != ")":
+            params.append(self.type())
+        self.take(")")
+        ret = self.type()
+        throws = []
+        while self.peek() == "^":
+            self.take()
+            throws.append(self.field_type())
+        return tparams, params, ret, throws
+
+
+def java_version(major: int, minor: int) -> str:
+    if major >= 49:
+        v = f"Java {major - 44}"
+    else:
+        v = {45: "Java 1.0/1.1", 46: "Java 1.2", 47: "Java 1.3", 48: "Java 1.4"}.get(major, "?")
+    if minor == 0xFFFF:
+        v += " (mit Preview-Features)"
+    return v
+
+
+def _flags(access: int, table) -> list[str]:
+    return [word for bit, word in table if access & bit]
+
+
+def render_class(cf: ClassFile) -> Text:
+    """Zusammenfassung wie „javap -p“, mit Generics."""
+    simple = cf.name.rpartition(".")[2].rpartition("$")[2]
+    flags = _flags(cf.access, _CLASS_FLAGS)
+    if cf.access & ACC_ANNOTATION:
+        kind = "@interface"
+    elif cf.access & ACC_INTERFACE:
+        kind = "interface"
+    elif cf.access & ACC_ENUM:
+        kind = "enum"
+    elif cf.access & ACC_MODULE:
+        kind = "module"
+    elif cf.super_name == "java.lang.Record":
+        kind = "record"
+    else:
+        kind = "class"
+    if kind in ("interface", "@interface"):
+        flags = [f for f in flags if f != "abstract"]
+    if kind in ("enum", "record"):
+        flags = [f for f in flags if f != "final"]
+    tparams, sup, ifaces = "", cf.super_name, list(cf.interfaces)
+    if cf.signature:
+        try:
+            sig = _Sig(cf.signature)
+            tparams = sig.type_params()
+            sup = sig.field_type()
+            ifaces = []
+            while sig.peek():
+                ifaces.append(sig.field_type())
+        except (ValueError, IndexError):
+            pass
+    sup = short_type(sup) if sup and "<" not in sup else sup
+    ifaces = [short_type(i) if "<" not in i else i for i in ifaces]
+    head = " ".join(flags + [kind, cf.name + tparams])
+    if kind == "class" and sup and sup != "Object":
+        head += " extends " + sup
+    if kind == "@interface":
+        ifaces = [i for i in ifaces if i != "java.lang.annotation.Annotation"]
+    if ifaces:
+        head += (" extends " if kind in ("interface", "@interface") else " implements ") + \
+            ", ".join(ifaces)
+
+    t = Text()
+    t.append(head + "\n", style="bold")
+    info = f"{java_version(cf.major, cf.minor)} · Klassenformat {cf.major}.{cf.minor}"
+    if cf.source:
+        info += f" · Quelle: {cf.source}"
+    t.append(info + "\n", style="dim")
+
+    def member_type(m: Member, method: bool):
+        for text in (m.signature, m.descriptor):
+            if text:
+                try:
+                    sig = _Sig(text)
+                    return sig.method() if method else sig.type()
+                except (ValueError, IndexError):
+                    continue
+        return None
+
+    fields = [f for f in cf.fields if not f.access & ACC_SYNTHETIC]
+    if fields:
+        t.append(f"\nFelder ({len(fields)})\n", style="bold cyan")
+        for f in fields:
+            typ = member_type(f, False) or f.descriptor
+            t.append("  " + " ".join(_flags(f.access, _FIELD_FLAGS) + [typ, f.name]) + "\n")
+    methods = [m for m in cf.methods if not m.access & (ACC_SYNTHETIC | ACC_BRIDGE)]
+    hidden = len(cf.methods) - len(methods)
+    if methods:
+        t.append(f"\nKonstruktoren und Methoden ({len(methods)})\n", style="bold cyan")
+        for m in methods:
+            flags = _flags(m.access, _METHOD_FLAGS)
+            if m.name == "<clinit>":
+                t.append("  static {}\n")
+                continue
+            parsed = member_type(m, True)
+            if parsed is None:
+                t.append("  " + " ".join(flags + [m.name + m.descriptor]) + "\n")
+                continue
+            tparams, params, ret, throws = parsed
+            if m.access & ACC_VARARGS and params and params[-1].endswith("[]"):
+                params[-1] = params[-1][:-2] + "..."
+            name = simple if m.name == "<init>" else m.name
+            words = flags + ([tparams] if tparams else []) + ([] if m.name == "<init>" else [ret])
+            line = " ".join(words + [f"{name}({', '.join(params)})"])
+            throws = throws or [short_type(x) for x in m.exceptions]
+            if throws:
+                line += " throws " + ", ".join(throws)
+            t.append("  " + line + "\n")
+    if hidden:
+        t.append(f"  ({plural(hidden, 'vom Compiler erzeugte Methode', 'vom Compiler erzeugte Methoden')}"
+                 " ausgeblendet)\n", style="dim")
+    return t
 
 
 def resolve(prefix: str, name: str) -> str:
@@ -1179,6 +1512,10 @@ class FindBar(Horizontal):
         yield Label("", id="findcount")
 
 
+class InfoScroll(VerticalScroll):
+    BINDINGS = [Binding("escape", "app.focus_list", "Zur Liste")]
+
+
 class FilterInput(Input):
     BINDINGS = [Binding("escape", "app.clear_filter", "Filter weg"),
                 Binding("down", "app.focus_list", show=False)]
@@ -1274,6 +1611,8 @@ class ZipNavApp(App):
         self.last_dir: str | None = None
         self.search_state: tuple[str, bool, bool] = ("", False, False)
         self.find_origin: tuple[int, int] = (0, 0)
+        self.class_shown: str | None = None
+        self.javap_shown = False
         self.marks: set[str] = set()
         self.marks_ctx: tuple[int, str] | None = None
         self.undo_stack: list[UndoStep] = []
@@ -1316,7 +1655,7 @@ class ZipNavApp(App):
                 yield FindBar(id="findbar")
                 with ContentSwitcher(initial="info", id="switch"):
                     yield Editor.code_editor("", id="editor")
-                    with VerticalScroll(id="info"):
+                    with InfoScroll(id="info"):
                         yield Static(id="infotext")
         yield Footer()
 
@@ -1450,6 +1789,7 @@ class ZipNavApp(App):
             return
         self.commit_editor()
         self.shown, self.cur = ident, None
+        self.class_shown, self.javap_shown = None, False
         self.query_one(FindBar).remove_class("visible")
         arch = self.arch
         if key is None:
@@ -1485,6 +1825,19 @@ class ZipNavApp(App):
         except Exception as ex:
             self.show_info(key, meta + f"\nFehler beim Lesen: {ex}")
             return
+        if looks_like_class(key, data[:8]):
+            try:
+                cf = parse_class(data)
+            except Exception:
+                cf = None
+            if cf is not None:
+                body = render_class(cf)
+                body.append("\n" + ("Enter: Bytecode mit javap anzeigen" if shutil.which("javap")
+                                     else "Für den Bytecode wird javap (aus einem JDK) gebraucht."),
+                            style="dim italic")
+                self.show_info(key, body)
+                self.class_shown = key
+                return
         decoded = decode_text(data)
         if decoded is None:
             self.show_info(key, meta + "\nBinärdatei – mit e im externen Editor öffnen.\n\n"
@@ -1577,8 +1930,51 @@ class ZipNavApp(App):
             if e.child.read_only:
                 self.notify(f"Nur lesen: Archiv {e.child.read_only_reason}.", severity="warning")
             return
+        if self.class_shown == key:
+            if self.javap_shown:
+                self.show_preview(key, force=True)
+            else:
+                self.show_javap(key)
+            return
         if self.query_one(ContentSwitcher).current == "editor":
             self.editor.focus()
+
+    def show_javap(self, key: str) -> None:
+        javap = shutil.which("javap")
+        if not javap:
+            self.notify("javap nicht gefunden – dafür wird ein JDK gebraucht.", severity="warning")
+            return
+        try:
+            data = self.arch.read(key)
+        except Exception as ex:
+            self.notify(f"Fehler beim Lesen: {ex}", severity="error")
+            return
+        ident = self.shown
+        self.query_one("#infotext", Static).update(Text("javap -c -p läuft …", style="dim"))
+
+        def work() -> None:
+            with tempfile.TemporaryDirectory(prefix="zipnav-") as tmp:
+                path = os.path.join(tmp, basename(key))
+                with open(path, "wb") as f:
+                    f.write(data)
+                try:
+                    r = subprocess.run([javap, "-c", "-p", path], capture_output=True,
+                                       text=True, timeout=60)
+                    out = r.stdout if r.returncode == 0 else (r.stderr or r.stdout)
+                except Exception as ex:
+                    out = f"javap fehlgeschlagen: {ex}"
+            self.call_from_thread(self._javap_done, ident, key, out)
+
+        self.run_worker(work, thread=True, exclusive=True, group="javap")
+
+    def _javap_done(self, ident, key: str, out: str) -> None:
+        if self.shown != ident:
+            return
+        self.show_info(key, Text(out))
+        self.javap_shown = True
+        info = self.query_one("#info", InfoScroll)
+        info.scroll_home(animate=False)
+        info.focus()
 
     def action_go_up(self) -> None:
         self.reset_filter()

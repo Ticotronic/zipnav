@@ -339,3 +339,33 @@ def test_multi_select_delete_move_export(sample_zip, tmp_path):
     run(scenario())
     assert (tmp_path / "out" / "docs" / "latin.txt").exists()
     assert (tmp_path / "out" / "src" / "Main.java").exists()
+
+
+def test_class_file_summary_and_javap(tmp_path):
+    import shutil
+    from java_classes import CLASSES
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as z:
+        for name, data in CLASSES.items():
+            z.writestr(name, data)
+    path = tmp_path / "app.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("lib/demo.jar", inner.getvalue())
+
+    async def scenario():
+        app = ZipNavApp(str(path), start="lib/demo.jar/com/example/Demo.class")
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause()
+            info = str(app.query_one("#infotext").render())
+            assert "Java 17" in info and "public static void main(String...)" in info
+            if not shutil.which("javap"):
+                return
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "Code:" in str(app.query_one("#infotext").render())
+            assert app.focused is app.query_one("#info")
+            await pilot.press("escape", "enter")                  # zurück zur Zusammenfassung
+            await pilot.pause()
+            assert "Java 17" in str(app.query_one("#infotext").render())
+    run(scenario())
