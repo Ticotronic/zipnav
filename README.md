@@ -18,6 +18,8 @@ Archiven, etwa einem `.jar` in einem `.zip`.
   Dateimanager ins Terminal ziehen.
 - **Rückgängig und Wiederholen** für Löschen, Umbenennen, Ersetzen, Importieren und
   bearbeitete Dateien, bis zum nächsten Speichern.
+- **Kompression pro Eintrag umstellen** (`m`): „gespeichert“ oder „Deflate“, für einzelne Dateien,
+  markierte oder ganze Ordner, z. B. für `mimetype` in epub- oder ODF-Dateien.
 - **Zwei Archive vergleichen** (`v` oder `zipnav alt.jar --diff neu.jar`): neue, entfernte und
   geänderte Dateien, auch in verschachtelten Archiven, mit Diff für Text und `.class`-Dateien.
 - **Java-Klassen lesbar:** `.class`-Dateien zeigen Java-Version, Felder und Methoden mit
@@ -83,6 +85,7 @@ zipnav app.war WEB-INF/lib/core.jar --diff core-neu.jar
 | Strg+R in der Suchleiste | alle Treffer ersetzen (mit Strg+Z rückgängig) |
 | Strg+S | Änderungen anzeigen; ein zweites Strg+S (oder s) speichert alle Ebenen |
 | c | Änderungen anzeigen, ohne zu speichern |
+| m | Kompression der markierten Einträge bzw. des Eintrags oder Ordners umstellen (gespeichert / Deflate) |
 | v | das geöffnete Archiv (auch ein verschachteltes) mit einer Datei von der Platte vergleichen; Enter springt zur Datei |
 | Strg+Q, q | beenden (fragt bei ungespeicherten Änderungen) |
 | n / N | neue Datei / neuer Ordner (Pfade wie `conf/app.yml` möglich) |

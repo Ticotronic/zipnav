@@ -321,3 +321,24 @@ def test_compare_archives(two_versions):
     assert items[("README.md",)] == "geändert"
     assert items[("lib/util.jar", "extra.txt")] == "entfernt"
     assert zipnav.compare_archives(b, b) == []
+
+
+def test_set_compression(sample_zip):
+    arch = Archive.open_path(str(sample_zip))
+    assert arch.set_compression(["mimetype"], zipfile.ZIP_STORED) == 0      # ist schon so
+    assert not arch.dirty
+    assert arch.set_compression(["mimetype", "docs/"], zipfile.ZIP_DEFLATED) == 1
+    assert arch.set_compression(["docs/"], zipfile.ZIP_STORED) == 1
+    notes = {c.chain: (c.kind, c.note) for c in zipnav.collect_changes(arch)}
+    assert notes == {("mimetype",): ("geändert", "Kompression: gespeichert → Deflate"),
+                     ("docs/latin.txt",): ("geändert", "Kompression: Deflate → gespeichert")}
+    detail = str(zipnav.change_details(next(c for c in zipnav.collect_changes(arch))))
+    assert detail.startswith("Kompression:")
+    with pytest.raises(ArchiveError):
+        arch.set_compression(["README.md"], zipfile.ZIP_LZMA)
+    arch.save(str(sample_zip))
+    with zipfile.ZipFile(sample_zip) as z:
+        assert z.getinfo("mimetype").compress_type == zipfile.ZIP_DEFLATED
+        assert z.getinfo("docs/latin.txt").compress_type == zipfile.ZIP_STORED
+        assert z.read("docs/latin.txt") == "Grüße aus Köln\n".encode("cp1252")
+    assert zipnav.collect_changes(arch) == []

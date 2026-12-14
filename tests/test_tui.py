@@ -446,3 +446,37 @@ def test_compare_screen_and_jump(two_versions):
             await pilot.pause()
             assert "A: app-1.0.zip › lib/core.jar" in str(app.screen.query("Label")[1].render())
     run(scenario())
+
+
+def test_compression_dialog_review_and_undo(sample_zip):
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause()
+            select(app, "mimetype")
+            await pilot.pause()
+            await pilot.press("m")
+            await pilot.pause()
+            assert "jetzt: gespeichert" in str(app.screen.query("Label").first().render())
+            await pilot.press("d")
+            await pilot.pause()
+            assert app.root.entries["mimetype"].info.compress_type == zipfile.ZIP_DEFLATED
+            assert app.current_key() == "mimetype"
+            assert str(app.query_one("#fileinfo").render()).endswith("LF · Deflate")
+            await pilot.press("c")
+            await pilot.pause()
+            assert "Kompression: gespeichert → Deflate" in \
+                str(app.screen.query_one("#changes").get_option_at_index(0).prompt)
+            await pilot.press("escape", "u")
+            await pilot.pause()
+            assert app.root.entries["mimetype"].info.compress_type == zipfile.ZIP_STORED
+            assert not app.root.dirty
+            select(app, "docs/")                               # ganzer Ordner
+            await pilot.press("m", "g")
+            await pilot.pause()
+            await pilot.press("ctrl+s", "s")
+            await wait_saved(pilot, app)
+    run(scenario())
+    with zipfile.ZipFile(sample_zip) as z:
+        assert z.getinfo("docs/latin.txt").compress_type == zipfile.ZIP_STORED
+        assert z.getinfo("mimetype").compress_type == zipfile.ZIP_STORED

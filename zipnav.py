@@ -131,6 +131,7 @@ class Entry:
     dirty: bool = False
     base_name: str | None = None           # Name beim Öffnen/letzten Speichern (None = neu)
     base_data: bytes | None = None         # Inhalt beim letzten Speichern (None = aus src lesen)
+    base_compress: int | None = None       # Kompression beim Öffnen/letzten Speichern
 
     @property
     def is_dir(self) -> bool:
@@ -165,7 +166,7 @@ class Archive:
             self.read_only_reason = "nutzt eine nicht unterstützte Kompression"
         for i in infos:
             self.entries[i.filename] = Entry(info=clone_info(i, i.filename), src=i,
-                                             base_name=i.filename)
+                                             base_name=i.filename, base_compress=i.compress_type)
         self.base_names = set(names)
 
     @classmethod
@@ -196,6 +197,7 @@ class Archive:
         for name, e in self.entries.items():
             e.dirty = False
             e.base_name = name
+            e.base_compress = e.info.compress_type
             if e.data is not None:
                 e.base_data = e.data
             if e.child is not None:
@@ -269,6 +271,23 @@ class Archive:
         e = self.entries[name]
         e.data, e.child, e.dirty = data, None, True
         touch(e.info)
+
+    def set_compression(self, names: list[str], method: int) -> int:
+        """Stellt die Kompression von Dateien (Ordner: alles darin) um. Liefert die Anzahl."""
+        self._check_writable()
+        if method not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ArchiveError("Nur „gespeichert“ und „Deflate“ sind vorgesehen")
+        targets = {n for key in names
+                   for n in ([m for m in self.entries if m.startswith(key)] if key.endswith("/")
+                             else [key])}
+        changed = 0
+        for n in targets:
+            e = self.entries[n]
+            if not e.is_dir and e.info.compress_type != method:
+                e.info.compress_type = method
+                e.dirty = True
+                changed += 1
+        return changed
 
     def add_file(self, path: str, data: bytes = b"", mode: int = 0o644,
                  mtime: float | None = None) -> None:
@@ -939,6 +958,7 @@ class Change:
     entry: Entry | None = None  # None bei gelöschten Einträgen
     old_name: str | None = None # bei umbenannten Einträgen
     modified: bool = False      # Inhalt geändert (auch bei umbenannten)
+    note: str = ""              # z. B. „Kompression: Deflate → gespeichert“
 
 
 def collect_changes(arch: Archive, chain: tuple[str, ...] = ()) -> list[Change]:
@@ -965,10 +985,15 @@ def collect_changes(arch: Archive, chain: tuple[str, ...] = ()) -> list[Change]:
                 modified = e.data != arch.base_bytes(e)
             except Exception:
                 modified = True
+        note = ""
+        if not e.is_dir and e.base_compress is not None \
+                and e.info.compress_type != e.base_compress:
+            note = (f"Kompression: {COMPRESSION_NAMES.get(e.base_compress, e.base_compress)} → "
+                    f"{COMPRESSION_NAMES.get(e.info.compress_type, e.info.compress_type)}")
         if renamed:
-            out.append(Change("umbenannt", path, arch, e, e.base_name, modified))
-        elif modified:
-            out.append(Change("geändert", path, arch, e, modified=True))
+            out.append(Change("umbenannt", path, arch, e, e.base_name, modified, note))
+        elif modified or note:
+            out.append(Change("geändert", path, arch, e, modified=modified, note=note))
     for gone in arch.base_names - present:
         out.append(Change("gelöscht", chain + (gone,), arch))
     out.sort(key=lambda c: [p.lower() for p in c.chain])
@@ -990,6 +1015,8 @@ def render_change(c: Change) -> Text:
         t.append(part, style="magenta" if i < len(c.chain) - 1 else "")
     if c.kind == "umbenannt":
         t.append(f"   (vorher {c.old_name}{', Inhalt geändert' if c.modified else ''})", style="dim")
+    if c.note:
+        t.append(f"   ({c.note})", style="dim")
     return t
 
 
@@ -1004,8 +1031,10 @@ def change_details(c: Change, max_lines: int = 3000) -> Text:
         return Text("Neuer Ordner." if c.kind == "neu" else f"Ordner umbenannt: {c.old_name} → {name}")
     if c.kind == "umbenannt":
         t.append(f"Umbenannt: {c.old_name} → {name}\n\n")
-        if not c.modified:
-            return t
+    if c.note:
+        t.append(c.note + "\n\n")
+    if c.kind in ("umbenannt", "geändert") and not c.modified:
+        return t
     try:
         new = c.archive.read(name)
         old = None if c.kind == "neu" else (c.archive.base_bytes(e) or b"")
@@ -1745,6 +1774,7 @@ class FileList(DataTable):
         Binding("u,ctrl+z", "app.undo", "Rückgängig"),
         Binding("c", "app.review", "Änderungen"),
         Binding("v", "app.compare", "Vergleichen"),
+        Binding("m", "app.compression", "Kompression"),
         Binding("i", "app.import", "Import"),
         Binding("x", "app.export", "Export"),
         Binding("R", "app.replace", "Ersetzen"),
@@ -2149,7 +2179,8 @@ class ZipNavApp(App):
         if changed:
             info.append("● ", style="bold yellow")
         info.append(c.name, style="bold")
-        info.append(f"   {c.encoding}{' + BOM' if c.bom else ''} · {nl}", style="dim")
+        method = COMPRESSION_NAMES.get(e.info.compress_type, "?") if e is not None else "?"
+        info.append(f"   {c.encoding}{' + BOM' if c.bom else ''} · {nl} · {method}", style="dim")
         if c.archive.read_only:
             info.append("   [nur lesen]", style="bold red")
         self.query_one("#fileinfo", Static).update(info)
@@ -2348,6 +2379,49 @@ class ZipNavApp(App):
         for k in list(self.marks):
             self._set_mark(k, False)
         self.update_crumbs()
+
+    # --- Kompression -------------------------------------------------------------------
+    def action_compression(self) -> None:
+        keys = self.selected_keys()
+        if not keys or not self.writable():
+            return
+        arch = self.arch
+        files = [n for key in keys
+                 for n in ([m for m in arch.entries if m.startswith(key)] if key.endswith("/")
+                           else [key]) if not arch.entries[n].is_dir]
+        if not files:
+            self.notify("Keine Dateien ausgewählt.")
+            return
+        counts: dict[str, int] = {}
+        for n in files:
+            method = COMPRESSION_NAMES.get(arch.entries[n].info.compress_type, "?")
+            counts[method] = counts.get(method, 0) + 1
+        now = ", ".join(f"{m} {n}×" for m, n in counts.items()) if len(files) > 1 else \
+            next(iter(counts))
+        what = f"„{basename(files[0])}“" if len(files) == 1 else plural(len(files), "Datei", "Dateien")
+
+        def done(choice: str | None) -> None:
+            if choice not in ("stored", "deflate"):
+                return
+            method = zipfile.ZIP_STORED if choice == "stored" else zipfile.ZIP_DEFLATED
+            self.commit_editor()
+            self.record(f"Kompression von {what}")
+            changed = arch.set_compression(files, method)
+            if not changed:
+                self.drop_failed_record()
+                self.notify("Nichts zu ändern – die Kompression ist schon so.")
+                return
+            self.marks.clear()
+            self.refresh_list(force=True)
+            self.update_status()
+            self.notify(f"{plural(changed, 'Datei', 'Dateien')} auf „"
+                        f"{COMPRESSION_NAMES[method]}“ umgestellt.")
+
+        self.push_screen(ChoiceScreen(
+            f"Kompression für {what} (jetzt: {now}).\n„Gespeichert“ ist unkomprimiert, "
+            "z. B. für mimetype in epub- oder ODF-Dateien.",
+            [("stored", "Gespeichert", "primary", "g"), ("deflate", "Deflate", "primary", "d"),
+             ("cancel", "Abbrechen", "default", "n")]), done)
 
     # --- Archive vergleichen -----------------------------------------------------------
     def action_compare(self) -> None:
