@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zipnav"
+version = "0.2.0"
+description = "TUI zum Durchsuchen und Bearbeiten von ZIP-Archiven (auch verschachtelt)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["textual>=1.0"]
+
+[project.optional-dependencies]
+syntax = ["textual[syntax]>=1.0"]
+dev = ["pytest"]
+
+[project.scripts]
+zipnav = "zipnav:main"
+
+[tool.setuptools]
+py-modules = ["zipnav"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

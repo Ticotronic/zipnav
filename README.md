@@ -1,0 +1,100 @@
+# zipnav
+
+Eine Terminal-Oberfläche (TUI), mit der man ZIP-Archive wie Ordner durchsucht, Textdateien
+darin direkt bearbeitet und das Archiv wieder speichert. Das geht auch in verschachtelten
+Archiven, etwa einem `.jar` in einem `.zip`.
+
+- **Navigieren wie im Dateimanager:** Ordner und verschachtelte Archive (`.jar`, `.war`,
+  `.zip`, `.docx`, `.epub`, …) öffnet man mit Enter.
+- **Eingebauter Editor** mit Syntax-Highlighting. Zeichenkodierung (UTF-8, UTF-16 mit BOM,
+  cp1252/Latin-1) und Zeilenenden (CRLF/LF) jeder Datei bleiben erhalten.
+- **Austausch mit der Platte:** Dateien und Ordner importieren, Einträge durch Dateien
+  ersetzen (z. B. Binaries) und exportieren. Dateien lassen sich auch per Drag & Drop aus dem
+  Dateimanager ins Terminal ziehen.
+- **Sicheres Speichern:** Das Archiv wird in eine temporäre Datei geschrieben, geprüft und
+  dann in einem Schritt gegen das Original getauscht. Reihenfolge, Kompressionsart, Rechte,
+  Zeitstempel und Kommentare der Einträge bleiben erhalten.
+
+## Installation
+
+**Ubuntu / Debian / Linux Mint** (mit [pipx](https://pipx.pypa.io)):
+
+```bash
+sudo apt install pipx && pipx ensurepath
+pipx install "zipnav[syntax] @ git+https://github.com/Ticotronic/zipnav"
+```
+
+**NixOS / Nix:**
+
+```bash
+nix run github:Ticotronic/zipnav -- archiv.zip
+```
+
+Als Paket in einer eigenen Flake:
+`inputs.zipnav.url = "github:Ticotronic/zipnav";` und dann
+`zipnav.packages.${system}.default`.
+
+**Ohne Installation:** `pip install "textual[syntax]"` und `python3 zipnav.py archiv.zip`.
+
+## Benutzung
+
+```bash
+zipnav archiv.zip       # öffnen; existiert die Datei nicht, wird sie beim Speichern angelegt
+zipnav -b archiv.zip    # vor dem Speichern archiv.zip.bak anlegen
+```
+
+| Taste | Funktion |
+|---|---|
+| ↑ ↓ (j k) | in der Liste bewegen; rechts erscheint die Vorschau |
+| Enter, → (l) | Ordner/Archiv öffnen bzw. in den Editor springen |
+| ←, Backspace (h) | eine Ebene hoch |
+| Esc | aus dem Editor zurück in die Liste |
+| Strg+S | Archiv speichern (alle Ebenen) |
+| Strg+Q, q | beenden (fragt bei ungespeicherten Änderungen) |
+| n / N | neue Datei / neuer Ordner (Pfade wie `conf/app.yml` möglich) |
+| r, F2 | umbenennen oder verschieben |
+| d, Entf | löschen |
+| i | Datei oder Ordner von der Platte importieren |
+| R | markierte Datei durch eine Datei von der Platte ersetzen |
+| x | markierte Datei oder Ordner auf die Platte exportieren |
+| e | im externen Editor (`$VISUAL`/`$EDITOR`) öffnen |
+| / | Liste filtern |
+| ?, F1 | alle Tasten anzeigen |
+
+Änderungen im Editor übernimmt zipnav automatisch, sobald man zu einer anderen Datei wechselt.
+Auf die Platte geschrieben wird erst mit Strg+S. Ein ● markiert, was noch nicht gespeichert ist.
+
+### Einschränkungen
+
+- Archive mit verschlüsselten oder doppelten Einträgen oder mit einer nicht unterstützten
+  Kompression (z. B. Deflate64) öffnet zipnav nur zum Lesen.
+- Beim Speichern werden alle Einträge neu komprimiert. Der Inhalt bleibt gleich, die
+  Dateigröße kann sich minimal ändern.
+- Geöffnete verschachtelte Archive liegen vollständig im Arbeitsspeicher.
+- Beim Export werden Einträge mit unsicheren Pfaden (`../`, absolute Pfade) übersprungen.
+
+## Integration in Nemo (Cinnamon)
+
+`~/.local/share/nemo/actions/zipnav.nemo_action` fügt „Mit zipnav öffnen“ ins Kontextmenü ein.
+Den Pfad zu `zipnav` musst du an dein System anpassen:
+
+```ini
+[Nemo Action]
+Active=true
+Name=Mit zipnav öffnen
+Comment=%f in zipnav öffnen
+Exec=gnome-terminal -- /home/DEIN_NAME/.local/bin/zipnav %F
+Icon-Name=package-x-generic
+Selection=s
+Extensions=zip;jar;war;ear;aar;apk;epub;whl;docx;xlsx;pptx;odt;ods;odp;
+Quote=double
+```
+
+## Entwicklung
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -e ".[syntax,dev]"
+.venv/bin/pytest          # oder unter Nix: nix develop -c pytest
+```
+
+Die Oberflächentests laufen mit Textuals Pilot, also ohne echtes Terminal.

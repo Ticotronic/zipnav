@@ -1,0 +1,1413 @@
+#!/usr/bin/env python3
+"""zipnav – eine TUI, um ZIP-Archive wie Ordner zu durchsuchen und Textdateien darin zu bearbeiten.
+
+Aufruf:
+    zipnav ARCHIV.zip [--backup]
+
+Verschachtelte Archive (.jar, .war, .zip in .zip, .docx, …) öffnet man mit Enter wie einen Ordner.
+Dateien und Ordner lassen sich von der Platte importieren (i oder per Drag & Drop ins Terminal),
+Einträge durch Dateien von der Platte ersetzen (R) und auf die Platte exportieren (x).
+Mit Strg+S wird das ganze Archiv neu geschrieben, auch die verschachtelten Archive, die sich
+geändert haben. Das Speichern läuft über eine temporäre Datei, die geprüft und dann atomar
+eingesetzt wird. Reihenfolge, Kompressionsart, Rechte, Zeitstempel und Kommentare der Einträge
+bleiben erhalten.
+"""
+from __future__ import annotations
+
+import argparse
+import codecs
+import io
+import os
+import shlex
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import zipfile
+from dataclasses import dataclass
+
+try:
+    from rich.text import Text
+    from textual import events, on
+    from textual.app import App, ComposeResult
+    from textual.binding import Binding
+    from textual.containers import Horizontal, Vertical, VerticalScroll
+    from textual.coordinate import Coordinate
+    from textual.screen import ModalScreen
+    from textual.suggester import Suggester
+    from textual.widgets import (Button, ContentSwitcher, DataTable, DirectoryTree, Footer,
+                                 Header, Input, Label, Static, TextArea)
+except ImportError:  # pragma: no cover
+    sys.exit("zipnav braucht das Paket 'textual':  pip install 'textual[syntax]'")
+
+MAX_EDIT_SIZE = 8 * 1024 * 1024          # größere Dateien nur über den externen Editor
+ZIP64_EXTRA = 0x0001
+TIME_EXTRAS = {0x5455, 0x000A}            # Unix- bzw. NTFS-Zeitstempel
+SUPPORTED_COMPRESSION = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED,
+                         zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA}
+if hasattr(zipfile, "ZIP_ZSTANDARD"):     # Python ≥ 3.14
+    SUPPORTED_COMPRESSION.add(zipfile.ZIP_ZSTANDARD)
+COMPRESSION_NAMES = {0: "gespeichert", 8: "Deflate", 12: "BZIP2", 14: "LZMA", 93: "Zstandard"}
+ARCHIVE_EXTS = {".zip", ".jar", ".war", ".ear", ".aar", ".apk", ".epub", ".docx", ".xlsx",
+                ".pptx", ".odt", ".ods", ".odp", ".whl", ".nupkg", ".vsix", ".xpi", ".cbz", ".kmz"}
+LANGUAGES = {
+    ".py": "python", ".json": "json", ".md": "markdown", ".markdown": "markdown",
+    ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".html": "html", ".htm": "html",
+    ".css": "css", ".js": "javascript", ".mjs": "javascript", ".java": "java", ".rs": "rust",
+    ".go": "go", ".sql": "sql", ".sh": "bash", ".bash": "bash", ".xml": "xml", ".pom": "xml",
+    ".xsd": "xml", ".xsl": "xml", ".svg": "xml", ".fxml": "xml", ".xhtml": "xml",
+}
+
+
+# --------------------------------------------------------------------------------------------
+# Archiv-Modell
+# --------------------------------------------------------------------------------------------
+
+class ArchiveError(Exception):
+    pass
+
+
+def strip_extra(extra: bytes, ids: set[int]) -> bytes:
+    """Entfernt Extra-Felder mit den angegebenen Header-IDs."""
+    out, i = bytearray(), 0
+    while i + 4 <= len(extra):
+        hid, size = struct.unpack("<HH", extra[i:i + 4])
+        end = i + 4 + size
+        if end > len(extra):
+            break                          # kaputter Rest: verwerfen
+        if hid not in ids:
+            out += extra[i:end]
+        i = end
+    return bytes(out)
+
+
+def clone_info(src: zipfile.ZipInfo, name: str) -> zipfile.ZipInfo:
+    dt = src.date_time if src.date_time[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+    zi = zipfile.ZipInfo(name, dt)
+    zi.compress_type = src.compress_type if src.compress_type in SUPPORTED_COMPRESSION \
+        else zipfile.ZIP_DEFLATED
+    zi.comment = src.comment
+    zi.extra = strip_extra(src.extra, {ZIP64_EXTRA})   # zipfile schreibt Zip64 selbst
+    zi.create_system = src.create_system
+    zi.external_attr = src.external_attr
+    zi.internal_attr = src.internal_attr
+    return zi
+
+
+def touch(info: zipfile.ZipInfo) -> None:
+    info.date_time = time.localtime()[:6]
+    info.extra = strip_extra(info.extra, TIME_EXTRAS | {ZIP64_EXTRA})
+
+
+@dataclass
+class Entry:
+    info: zipfile.ZipInfo                  # Metadaten, mit denen geschrieben wird
+    src: zipfile.ZipInfo | None            # Originaleintrag in der Quelle (None = neu)
+    data: bytes | None = None              # geänderter Inhalt
+    child: "Archive | None" = None         # geöffnetes verschachteltes Archiv
+    dirty: bool = False
+
+    @property
+    def is_dir(self) -> bool:
+        return self.info.filename.endswith("/")
+
+    @property
+    def size(self) -> int:
+        if self.data is not None:
+            return len(self.data)
+        return self.src.file_size if self.src is not None else 0
+
+
+class Archive:
+    def __init__(self, zf: zipfile.ZipFile | None, label: str):
+        self.zf = zf
+        self.label = label
+        self.entries: dict[str, Entry] = {}
+        self.comment = b""
+        self.structure_dirty = False
+        self.read_only_reason: str | None = None
+        if zf is None:
+            return
+        self.comment = zf.comment
+        infos = zf.infolist()
+        names = [i.filename for i in infos]
+        if len(set(names)) != len(names):
+            self.read_only_reason = "enthält doppelte Einträge"
+        elif any(i.flag_bits & 0x1 for i in infos):
+            self.read_only_reason = "enthält verschlüsselte Einträge"
+        elif any(i.compress_type not in SUPPORTED_COMPRESSION for i in infos):
+            self.read_only_reason = "nutzt eine nicht unterstützte Kompression"
+        for i in infos:
+            self.entries[i.filename] = Entry(info=clone_info(i, i.filename), src=i)
+
+    @classmethod
+    def open_path(cls, path: str) -> "Archive":
+        label = os.path.basename(path)
+        if not os.path.exists(path):
+            return cls(None, label)
+        return cls(zipfile.ZipFile(path), label)
+
+    @classmethod
+    def from_bytes(cls, data: bytes, label: str) -> "Archive":
+        return cls(zipfile.ZipFile(io.BytesIO(data)), label)
+
+    # --- Zustand ------------------------------------------------------------------------
+    @property
+    def read_only(self) -> bool:
+        return self.read_only_reason is not None
+
+    @property
+    def dirty(self) -> bool:
+        return self.structure_dirty or any(
+            e.dirty or (e.child is not None and e.child.dirty) for e in self.entries.values())
+
+    def mark_clean(self) -> None:
+        self.structure_dirty = False
+        for e in self.entries.values():
+            e.dirty = False
+            if e.child is not None:
+                e.child.mark_clean()
+
+    def _check_writable(self) -> None:
+        if self.read_only:
+            raise ArchiveError(f"„{self.label}“ ist schreibgeschützt: {self.read_only_reason}")
+
+    # --- Lesen --------------------------------------------------------------------------
+    def read(self, name: str) -> bytes:
+        e = self.entries[name]
+        if e.child is not None and e.child.dirty:
+            return e.child.to_bytes()
+        if e.data is not None:
+            return e.data
+        if e.src is None or e.is_dir:
+            return b""
+        return self.zf.read(e.src)
+
+    def head(self, name: str, n: int) -> bytes:
+        e = self.entries[name]
+        if e.child is not None:
+            return b"PK\x03\x04"
+        if e.data is not None:
+            return e.data[:n]
+        if e.src is None or e.is_dir:
+            return b""
+        with self.zf.open(e.src) as f:
+            return f.read(n)
+
+    def path_exists(self, path: str) -> bool:
+        p = path.rstrip("/")
+        return p in self.entries or any(n.startswith(p + "/") for n in self.entries)
+
+    def count_under(self, prefix: str) -> int:
+        return sum(1 for n in self.entries if n.startswith(prefix) and n != prefix)
+
+    def listdir(self, prefix: str):
+        """Liefert (ordner→Entry|None, geänderte Ordner, [(name, Entry)]) direkt unter prefix."""
+        dirs: dict[str, Entry | None] = {}
+        dirty_dirs: set[str] = set()
+        files: list[tuple[str, Entry]] = []
+        for name, e in self.entries.items():
+            if not name.startswith(prefix) or name == prefix:
+                continue
+            head, sep, tail = name[len(prefix):].partition("/")
+            if sep:
+                d = prefix + head + "/"
+                if tail == "":
+                    dirs[d] = e
+                else:
+                    dirs.setdefault(d, None)
+                if e.dirty or (e.child is not None and e.child.dirty):
+                    dirty_dirs.add(d)
+            else:
+                files.append((name, e))
+        return dirs, dirty_dirs, files
+
+    # --- Ändern -------------------------------------------------------------------------
+    def set_data(self, name: str, data: bytes) -> None:
+        self._check_writable()
+        e = self.entries[name]
+        e.data, e.child, e.dirty = data, None, True
+        touch(e.info)
+
+    def add_file(self, path: str, data: bytes = b"", mode: int = 0o644,
+                 mtime: float | None = None) -> None:
+        self._check_writable()
+        if self.path_exists(path):
+            raise ArchiveError(f"„{path}“ existiert bereits")
+        dt = time.localtime(mtime)[:6]
+        zi = zipfile.ZipInfo(path, dt if dt[0] >= 1980 else (1980, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        zi.external_attr = (stat.S_IFREG | (mode & 0o7777)) << 16
+        self.entries[path] = Entry(zi, None, data, dirty=True)
+        self.structure_dirty = True
+
+    def add_dir(self, path: str) -> None:
+        self._check_writable()
+        path = path.rstrip("/") + "/"
+        if self.path_exists(path):
+            raise ArchiveError(f"„{path}“ existiert bereits")
+        zi = zipfile.ZipInfo(path, time.localtime()[:6])
+        zi.external_attr = (0o40755 << 16) | 0x10
+        self.entries[path] = Entry(zi, None, None, dirty=True)
+        self.structure_dirty = True
+
+    def _keep_parent(self, path: str) -> None:
+        """Ein Ordner bleibt bestehen, auch wenn sein letzter Eintrag gelöscht/verschoben wird."""
+        parent = path.rstrip("/").rpartition("/")[0]
+        if parent and not any(n.startswith(parent + "/") for n in self.entries):
+            self.add_dir(parent + "/")
+
+    def delete(self, key: str) -> None:
+        self._check_writable()
+        victims = [n for n in self.entries if n.startswith(key)] if key.endswith("/") else [key]
+        for n in victims:
+            del self.entries[n]
+        self.structure_dirty = True
+        self._keep_parent(key)
+
+    def rename(self, old: str, new: str) -> str:
+        """Benennt Datei oder Ordner (old endet auf '/') um bzw. verschiebt sie. Liefert den neuen Schlüssel."""
+        self._check_writable()
+        if old.endswith("/"):
+            new = new.rstrip("/") + "/"
+            if new == old:
+                return old
+            if new.startswith(old):
+                raise ArchiveError("Ein Ordner kann nicht in sich selbst verschoben werden")
+            moved = {n: new + n[len(old):] for n in self.entries if n.startswith(old)}
+        else:
+            if new == old:
+                return old
+            moved = {old: new}
+        if self.path_exists(new):
+            raise ArchiveError(f"„{new}“ existiert bereits")
+        entries: dict[str, Entry] = {}
+        for n, e in self.entries.items():           # Reihenfolge bleibt erhalten
+            nn = moved.get(n, n)
+            if nn != n:
+                e.info = clone_info(e.info, nn)
+                e.dirty = True
+            entries[nn] = e
+        self.entries = entries
+        self.structure_dirty = True
+        self._keep_parent(old)
+        return new
+
+    # --- Schreiben ----------------------------------------------------------------------
+    def write_to(self, f) -> None:
+        with zipfile.ZipFile(f, "w", allowZip64=True) as out:
+            out.comment = self.comment
+            for name, e in self.entries.items():
+                if e.child is not None and e.child.dirty:
+                    e.data = e.child.to_bytes()
+                    touch(e.info)
+                zi = clone_info(e.info, name)
+                out.writestr(zi, b"" if e.is_dir else self.read(name))
+
+    def to_bytes(self) -> bytes:
+        bio = io.BytesIO()
+        self.write_to(bio)
+        return bio.getvalue()
+
+    def save(self, path: str, backup: bool = False) -> None:
+        self._check_writable()
+        path = os.path.realpath(path)
+        fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp",
+                                   dir=os.path.dirname(path))
+        try:
+            with os.fdopen(fd, "w+b") as f:
+                self.write_to(f)
+                f.flush()
+                os.fsync(f.fileno())
+                f.seek(0)
+                with zipfile.ZipFile(f) as check:      # CRC aller Einträge prüfen
+                    bad = check.testzip()
+                    if bad is not None:
+                        raise ArchiveError(f"Prüfung des neuen Archivs fehlgeschlagen bei „{bad}“")
+            if os.path.exists(path):
+                shutil.copymode(path, tmp)
+                if backup:
+                    shutil.copy2(path, path + ".bak")
+            else:
+                umask = os.umask(0)
+                os.umask(umask)
+                os.chmod(tmp, 0o666 & ~umask)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
+        self.mark_clean()
+
+
+# --------------------------------------------------------------------------------------------
+# Hilfsfunktionen
+# --------------------------------------------------------------------------------------------
+
+_BOMS = [(codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF32_LE, "utf-32-le"),
+         (codecs.BOM_UTF32_BE, "utf-32-be"), (codecs.BOM_UTF16_LE, "utf-16-le"),
+         (codecs.BOM_UTF16_BE, "utf-16-be")]
+
+
+def decode_text(data: bytes) -> tuple[str, str, bytes] | None:
+    """(text, encoding, bom) oder None, wenn die Daten nicht nach Text aussehen."""
+    for bom, enc in _BOMS:
+        if data.startswith(bom):
+            try:
+                return data[len(bom):].decode(enc), enc, bom
+            except UnicodeDecodeError:
+                return None
+    sample = data[:8192]
+    if b"\x00" in sample:
+        return None
+    try:
+        return data.decode("utf-8"), "utf-8", b""
+    except UnicodeDecodeError:
+        pass
+    ctrl = sum(1 for b in sample if b < 32 and b not in (9, 10, 12, 13, 27))
+    if ctrl > len(sample) * 0.02:
+        return None
+    try:
+        return data.decode("cp1252"), "cp1252", b""
+    except UnicodeDecodeError:
+        return data.decode("latin-1"), "latin-1", b""
+
+
+def resolve(prefix: str, name: str) -> str:
+    path = name.strip()
+    path = path.lstrip("/") if path.startswith("/") else prefix + path
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    if not parts:
+        raise ArchiveError("Leerer Name")
+    if ".." in parts:
+        raise ArchiveError("„..“ ist in Namen nicht erlaubt")
+    return "/".join(parts)
+
+
+def parent_prefix(prefix: str) -> str:
+    p = prefix.rstrip("/").rpartition("/")[0]
+    return p + "/" if p else ""
+
+
+def basename(key: str) -> str:
+    return key.rstrip("/").rpartition("/")[2]
+
+
+def human_size(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{int(n)} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def entries_text(n: int) -> str:
+    return f"{n} Eintrag" if n == 1 else f"{n} Einträge"
+
+
+def fmt_dt(dt) -> str:
+    return "%04d-%02d-%02d %02d:%02d" % tuple(dt[:5])
+
+
+def hexdump(data: bytes) -> str:
+    lines = []
+    for off in range(0, len(data), 16):
+        chunk = data[off:off + 16]
+        hx = " ".join(f"{b:02x}" for b in chunk)
+        asc = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        lines.append(f"{off:08x}  {hx:<47}  {asc}")
+    return "\n".join(lines)
+
+
+def is_zip_magic(head: bytes) -> bool:
+    return head[:4] in (b"PK\x03\x04", b"PK\x05\x06")
+
+
+def parse_dropped(text: str) -> list[str] | None:
+    """Pfade aus eingefügtem Text, z. B. wenn man Dateien aus dem Dateimanager ins Terminal zieht."""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        items = shlex.split(text)
+    except ValueError:
+        items = text.splitlines()
+    paths = []
+    for item in items:
+        if item.startswith("file://"):
+            item = urllib.parse.unquote(urllib.parse.urlparse(item).path)
+        item = os.path.expanduser(item)
+        if not os.path.exists(item):
+            return None
+        paths.append(os.path.abspath(item))
+    return paths or None
+
+
+def build_import_plan(arch: Archive, prefix: str, sources: list[str]):
+    """→ ([(Ziel im Archiv, Quelldatei)], [leere Ordner]) für Dateien/Ordner von der Platte."""
+    files: list[tuple[str, str]] = []
+    dirs: list[str] = []
+    for src in sources:
+        src = os.path.abspath(src).rstrip(os.sep) or os.sep
+        if os.path.isdir(src):
+            parent = os.path.dirname(src)
+            for root, dnames, fnames in os.walk(src):
+                dnames.sort()
+                rel = os.path.relpath(root, parent).replace(os.sep, "/")
+                if not dnames and not fnames:
+                    dirs.append(prefix + rel + "/")
+                for f in sorted(fnames):
+                    fp = os.path.join(root, f)
+                    if os.path.isfile(fp):
+                        files.append((f"{prefix}{rel}/{f}", fp))
+        elif os.path.isfile(src):
+            files.append((prefix + os.path.basename(src), src))
+    for target, _ in files:
+        if target not in arch.entries and arch.path_exists(target):
+            raise ArchiveError(f"„{target}“ ist im Archiv ein Ordner")
+    return files, dirs
+
+
+def apply_import(arch: Archive, files: list[tuple[str, str]], dirs: list[str]) -> None:
+    for target, src in files:
+        with open(src, "rb") as f:
+            data = f.read()
+        if target in arch.entries:
+            arch.set_data(target, data)          # Kompression/Rechte des Eintrags bleiben
+        else:
+            st = os.stat(src)
+            arch.add_file(target, data, st.st_mode, st.st_mtime)
+    for d in dirs:
+        if not arch.path_exists(d):
+            arch.add_dir(d)
+
+
+def export_targets(arch: Archive, key: str, dest: str):
+    """→ ([(Eintrag, Zielpfad)], Anzahl übersprungener unsicherer Pfade)."""
+    cut = key.rstrip("/").rpartition("/")[0]
+    cut = len(cut) + 1 if cut else 0
+    names = [n for n in arch.entries if n.startswith(key)] if key.endswith("/") else [key]
+    dest = os.path.realpath(dest)
+    pairs, skipped = [], 0
+    for n in names:
+        target = os.path.normpath(os.path.join(dest, n[cut:]))
+        if not target.startswith(dest + os.sep):   # Schutz vor „../“ oder absoluten Pfaden
+            skipped += 1
+            continue
+        pairs.append((n, target))
+    return pairs, skipped
+
+
+def write_export(arch: Archive, pairs: list[tuple[str, str]], key: str, dest: str) -> int:
+    if key.endswith("/"):
+        cut = key.rstrip("/").rpartition("/")[0]
+        os.makedirs(os.path.join(dest, key[len(cut) + 1 if cut else 0:]), exist_ok=True)
+    written = 0
+    for name, target in pairs:
+        e = arch.entries[name]
+        if e.is_dir:
+            os.makedirs(target, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.islink(target):
+            os.unlink(target)                      # nicht durch Symlinks hindurch schreiben
+        with open(target, "wb") as f:
+            f.write(arch.read(name))
+        mode = (e.info.external_attr >> 16) & 0o777
+        if e.info.create_system == 3 and mode:
+            os.chmod(target, mode)
+        t = time.mktime(tuple(e.info.date_time) + (0, 0, -1))
+        os.utime(target, (t, t))
+        written += 1
+    return written
+
+
+def plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+# --------------------------------------------------------------------------------------------
+# Dialoge
+# --------------------------------------------------------------------------------------------
+
+class InputScreen(ModalScreen[str | None]):
+    BINDINGS = [Binding("escape", "cancel", "Abbrechen")]
+
+    def __init__(self, title: str, prompt: str, value: str = ""):
+        super().__init__()
+        self._title, self._prompt, self._value = title, prompt, value
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label(Text(self._title, style="bold"))
+            yield Label(Text(self._prompt))
+            yield Input(value=self._value, id="dlg-input")
+
+    def on_mount(self) -> None:
+        self.query_one("#dlg-input", Input).focus()
+
+    @on(Input.Submitted, "#dlg-input")
+    def _submit(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.dismiss(event.value.strip() or None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ChoiceScreen(ModalScreen[str | None]):
+    """Frage mit Knöpfen. choices: (id, Beschriftung, Variante, Taste)."""
+    BINDINGS = [Binding("escape", "cancel", "Abbrechen")]
+
+    def __init__(self, question: str, choices: list[tuple[str, str, str, str]]):
+        super().__init__()
+        self._question, self._choices = question, choices
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label(Text(self._question))
+            with Horizontal(classes="buttons"):
+                for cid, label, variant, key in self._choices:
+                    yield Button(f"{label} [{key}]", id=f"choice-{cid}", variant=variant)
+
+    def on_mount(self) -> None:
+        self.query(Button).first().focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(event.button.id.removeprefix("choice-"))
+
+    def on_key(self, event) -> None:
+        for cid, _label, _variant, key in self._choices:
+            if event.key == key:
+                event.stop()
+                self.dismiss(cid)
+                return
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class PathSuggester(Suggester):
+    """Vervollständigt Pfade auf der Platte (mit → übernehmen)."""
+
+    def __init__(self, dirs_only: bool = False):
+        super().__init__(use_cache=False, case_sensitive=True)
+        self.dirs_only = dirs_only
+
+    async def get_suggestion(self, value: str) -> str | None:
+        d, part = os.path.split(os.path.expanduser(value))
+        if not part:
+            return None
+        try:
+            names = sorted(os.listdir(d or "."))
+        except OSError:
+            return None
+        for n in names:
+            if n.startswith(part):
+                isdir = os.path.isdir(os.path.join(d, n))
+                if self.dirs_only and not isdir:
+                    continue
+                return value + n[len(part):] + ("/" if isdir else "")
+        return None
+
+
+class DirsOnlyTree(DirectoryTree):
+    def filter_paths(self, paths):
+        return [p for p in paths if p.is_dir()]
+
+
+class PathScreen(ModalScreen[str | None]):
+    """Pfad auf der Platte wählen: tippen (mit Vervollständigung) oder im Baum auswählen."""
+    BINDINGS = [Binding("escape", "cancel", "Abbrechen"),
+                Binding("ctrl+up", "parent", "Ordner hoch")]
+
+    def __init__(self, title: str, hint: str, start_dir: str, dirs_only: bool = False):
+        super().__init__()
+        self._title, self._hint, self._dirs_only = title, hint, dirs_only
+        self._start = start_dir if os.path.isdir(start_dir) else os.path.expanduser("~")
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog picker"):
+            yield Label(Text(self._title, style="bold"))
+            yield Label(Text(self._hint + "\nEnter im Feld übernimmt · → vervollständigt · "
+                             "Tab wechselt zum Baum", style="dim"))
+            yield Input(value=self._start.rstrip("/") + "/", id="path", select_on_focus=False,
+                        suggester=PathSuggester(self._dirs_only))
+            yield (DirsOnlyTree if self._dirs_only else DirectoryTree)(self._start, id="tree")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        inp = self.query_one("#path", Input)
+        inp.focus()
+        inp.cursor_position = len(inp.value)
+
+    @on(Input.Changed, "#path")
+    def _changed(self, event: Input.Changed) -> None:
+        p = os.path.expanduser(event.value)
+        if event.value.endswith("/") and os.path.isdir(p):
+            tree = self.query_one("#tree", DirectoryTree)
+            if os.path.realpath(str(tree.path)) != os.path.realpath(p):
+                tree.path = p
+
+    @on(DirectoryTree.FileSelected)
+    def _file_selected(self, event: DirectoryTree.FileSelected) -> None:
+        event.stop()
+        self.dismiss(str(event.path))
+
+    @on(DirectoryTree.DirectorySelected)
+    def _dir_selected(self, event: DirectoryTree.DirectorySelected) -> None:
+        event.stop()
+        inp = self.query_one("#path", Input)
+        inp.value = str(event.path).rstrip("/") + "/"
+        inp.cursor_position = len(inp.value)
+
+    @on(Input.Submitted, "#path")
+    def _submit(self, event: Input.Submitted) -> None:
+        event.stop()
+        value = event.value.strip()
+        if not value:
+            return
+        p = os.path.abspath(os.path.expanduser(value))
+        if self._dirs_only:
+            if os.path.exists(p) and not os.path.isdir(p):
+                self.notify("Das ist kein Ordner.", severity="error")
+                return
+        elif not os.path.exists(p):
+            self.notify("Gibt es nicht.", severity="error")
+            return
+        self.dismiss(p)
+
+    def action_parent(self) -> None:
+        inp = self.query_one("#path", Input)
+        cur = os.path.expanduser(inp.value).rstrip("/")
+        if not os.path.isdir(cur):
+            cur = os.path.dirname(cur)
+        inp.value = (os.path.dirname(cur).rstrip("/") or "") + "/"
+        inp.cursor_position = len(inp.value)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+# --------------------------------------------------------------------------------------------
+# Widgets
+# --------------------------------------------------------------------------------------------
+
+class FileList(DataTable):
+    def on_paste(self, event: events.Paste) -> None:
+        event.stop()
+        self.app.handle_drop(event.text)
+
+    BINDINGS = [
+        Binding("right,l", "app.open_selected", "Öffnen", show=False),
+        Binding("left,backspace,h", "app.go_up", "Hoch", show=False),
+        Binding("j", "cursor_down", show=False),
+        Binding("k", "cursor_up", show=False),
+        Binding("n", "app.new_file", "Neue Datei"),
+        Binding("N", "app.new_dir", "Neuer Ordner"),
+        Binding("r,f2", "app.rename", "Umbenennen"),
+        Binding("d,delete", "app.delete", "Löschen"),
+        Binding("i", "app.import", "Import"),
+        Binding("R", "app.replace", "Ersetzen"),
+        Binding("x", "app.export", "Export"),
+        Binding("e", "app.external_edit", "$EDITOR"),
+        Binding("slash", "app.filter", "Filter"),
+        Binding("question_mark,f1", "app.show_help_panel", "Hilfe"),
+        Binding("q", "app.quit", "Beenden", show=False),
+    ]
+
+
+class Editor(TextArea):
+    BINDINGS = [Binding("escape", "app.focus_list", "Zur Liste")]
+
+
+class FilterInput(Input):
+    BINDINGS = [Binding("escape", "app.clear_filter", "Filter weg"),
+                Binding("down", "app.focus_list", show=False)]
+
+
+@dataclass
+class Level:
+    archive: Archive
+    entry: str | None = None   # Name dieses Archivs im übergeordneten Archiv
+    prefix: str = ""           # aktueller Ordner in diesem Archiv
+
+
+@dataclass
+class Buffer:
+    archive: Archive
+    name: str
+    original: str
+    encoding: str
+    bom: bytes
+
+
+# --------------------------------------------------------------------------------------------
+# App
+# --------------------------------------------------------------------------------------------
+
+class ZipNavApp(App):
+    TITLE = "zipnav"
+    CSS = """
+    #crumbs { height: 1; padding: 0 1; background: $boost; }
+    #main { height: 1fr; }
+    #left { width: 2fr; min-width: 30; border-right: tall $panel; }
+    #right { width: 3fr; }
+    #filter { display: none; }
+    #filter.visible { display: block; }
+    FileList { height: 1fr; }
+    #fileinfo { height: 1; padding: 0 1; background: $boost; }
+    #switch { height: 1fr; }
+    #info { padding: 1 2; }
+    InputScreen, ChoiceScreen { align: center middle; }
+    .dialog { width: 70; max-width: 95%; height: auto; border: thick $primary;
+              background: $surface; padding: 1 2; }
+    .buttons { height: auto; margin-top: 1; align-horizontal: right; }
+    .buttons Button { margin-left: 1; }
+    .picker { width: 90%; max-width: 130; height: 85%; }
+    #tree { height: 1fr; margin-top: 1; }
+    """
+    BINDINGS = [
+        Binding("ctrl+s", "save", "Speichern", priority=True),
+        Binding("ctrl+q", "quit", "Beenden", priority=True),
+    ]
+
+    def __init__(self, path: str, backup: bool = False):
+        super().__init__()
+        self.path = path
+        self.backup = backup
+        self.levels = [Level(Archive.open_path(path))]
+        self.cur: Buffer | None = None
+        self.shown: tuple[int, str | None] | None = None
+        self.filter = ""
+        self.last_dir: str | None = None
+
+    # --- Bequemlichkeiten ---------------------------------------------------------------
+    @property
+    def root(self) -> Archive:
+        return self.levels[0].archive
+
+    @property
+    def arch(self) -> Archive:
+        return self.levels[-1].archive
+
+    @property
+    def prefix(self) -> str:
+        return self.levels[-1].prefix
+
+    @prefix.setter
+    def prefix(self, value: str) -> None:
+        self.levels[-1].prefix = value
+
+    @property
+    def table(self) -> FileList:
+        return self.query_one(FileList)
+
+    @property
+    def editor(self) -> Editor:
+        return self.query_one(Editor)
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(id="crumbs")
+        with Horizontal(id="main"):
+            with Vertical(id="left"):
+                yield FilterInput(placeholder="Filter …", id="filter")
+                yield FileList(id="files", cursor_type="row")
+            with Vertical(id="right"):
+                yield Static(id="fileinfo")
+                with ContentSwitcher(initial="info", id="switch"):
+                    yield Editor.code_editor("", id="editor")
+                    with VerticalScroll(id="info"):
+                        yield Static(id="infotext")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        t = self.table
+        t.add_column(" ", key="mark", width=1)
+        t.add_column("Name", key="name")
+        t.add_column("Größe", key="size")
+        t.add_column("Geändert", key="date")
+        self.refresh_list()
+        t.focus()
+        if self.root.zf is None:
+            self.notify("Neues Archiv – es wird beim ersten Speichern angelegt.")
+        if self.root.read_only:
+            self.notify(f"Nur lesen: Archiv {self.root.read_only_reason}.", severity="warning")
+
+    # --- Liste --------------------------------------------------------------------------
+    def current_key(self) -> str | None:
+        t = self.table
+        if t.row_count == 0:
+            return None
+        return t.coordinate_to_cell_key(Coordinate(t.cursor_row, 0)).row_key.value
+
+    def row_key_for(self, path: str) -> str | None:
+        if not path.startswith(self.prefix):
+            return None
+        head, sep, _ = path[len(self.prefix):].partition("/")
+        return self.prefix + head + "/" if sep else path
+
+    def refresh_list(self, select: str | None = None, index: int | None = None,
+                     force: bool = False) -> None:
+        t = self.table
+        old = self.current_key()
+        old_row = t.cursor_row
+        t.clear()
+        arch, prefix = self.arch, self.prefix
+        mark = lambda dirty: Text("●" if dirty else " ", style="bold yellow")  # noqa: E731
+        if prefix or len(self.levels) > 1:
+            t.add_row(mark(False), Text("..", style="bold"), Text(""), Text(""), key="..")
+        dirs, dirty_dirs, files = arch.listdir(prefix)
+        flt = self.filter.lower()
+        for d in sorted(dirs, key=str.lower):
+            name = d[len(prefix):-1]
+            if flt and flt not in name.lower():
+                continue
+            e = dirs[d]
+            t.add_row(mark(d in dirty_dirs), Text(name + "/", style="bold cyan"),
+                      Text(entries_text(arch.count_under(d)), style="dim", justify="right"),
+                      Text(fmt_dt(e.info.date_time) if e else "", style="dim"), key=d)
+        for path, e in sorted(files, key=lambda f: f[0].lower()):
+            name = path[len(prefix):]
+            if flt and flt not in name.lower():
+                continue
+            nested = e.child is not None or os.path.splitext(name)[1].lower() in ARCHIVE_EXTS
+            t.add_row(mark(e.dirty or (e.child is not None and e.child.dirty)),
+                      Text(name + (" ⧉" if nested else ""), style="magenta" if nested else ""),
+                      Text(human_size(e.size), justify="right"),
+                      Text(fmt_dt(e.info.date_time), style="dim"), key=path)
+        self.update_crumbs()
+        if t.row_count == 0:
+            self.show_preview(None, force)
+            return
+        row = None
+        for k in (select, old):
+            if k is not None:
+                try:
+                    row = t.get_row_index(k)
+                    break
+                except Exception:
+                    pass
+        if row is None:
+            row = min(index if index is not None else old_row, t.row_count - 1)
+        t.move_cursor(row=max(row, 0), animate=False)
+        self.show_preview(self.current_key(), force)
+
+    def update_crumbs(self) -> None:
+        parts: list[tuple[str, str]] = [(self.root.label, "bold magenta")]
+        for lvl in self.levels[1:]:
+            *dirs, last = lvl.entry.split("/")
+            parts += [(p, "") for p in dirs] + [(last, "bold magenta")]
+        parts += [(p, "bold cyan") for p in self.prefix.strip("/").split("/") if p]
+        crumbs = Text()
+        for i, (p, style) in enumerate(parts):
+            if i:
+                crumbs.append(" › ", style="dim")
+            crumbs.append(p, style=style)
+        if self.arch.read_only:
+            crumbs.append("  [nur lesen]", style="bold red")
+        self.query_one("#crumbs", Static).update(crumbs)
+
+    def mark_row(self, buf: Buffer) -> None:
+        if buf.archive is self.arch:
+            try:
+                self.table.update_cell(buf.name, "mark", Text("●", style="bold yellow"))
+            except Exception:
+                pass
+
+    @on(DataTable.RowHighlighted, "#files")
+    def _row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.cursor_row == self.table.cursor_row:     # veraltete Meldungen ignorieren
+            self.show_preview(event.row_key.value)
+
+    @on(DataTable.RowSelected, "#files")
+    def _row_selected(self, event: DataTable.RowSelected) -> None:
+        self.action_open_selected()
+
+    # --- Vorschau / Editor --------------------------------------------------------------
+    def show_info(self, title: str, body: Text | str = "") -> None:
+        self.query_one("#fileinfo", Static).update(Text(title, style="bold"))
+        self.query_one("#infotext", Static).update(body if isinstance(body, Text) else Text(body))
+        self.query_one(ContentSwitcher).current = "info"
+
+    def show_preview(self, key: str | None, force: bool = False) -> None:
+        ident = (id(self.arch), key)
+        if not force and self.shown == ident:
+            return
+        self.commit_editor()
+        self.shown, self.cur = ident, None
+        arch = self.arch
+        if key is None:
+            self.show_info("", "Leerer Ordner.\n\nn = neue Datei, N = neuer Ordner")
+        elif key == "..":
+            self.show_info("..", "Eine Ebene höher (← oder Backspace)")
+        elif key.endswith("/"):
+            self.show_info(key, f"Ordner, {entries_text(arch.count_under(key))}.\n\n"
+                                "Enter oder → öffnet ihn.")
+        else:
+            self._preview_file(arch, key)
+        self.update_status()
+
+    def _preview_file(self, arch: Archive, key: str) -> None:
+        e = arch.entries[key]
+        meta = (f"Größe: {human_size(e.size)}\n"
+                f"Komprimiert: {human_size(e.src.compress_size) if e.src and not e.dirty else '–'}\n"
+                f"Methode: {COMPRESSION_NAMES.get(e.info.compress_type, e.info.compress_type)}\n"
+                f"Geändert: {fmt_dt(e.info.date_time)}\n")
+        if e.src is not None and e.src.flag_bits & 0x1:
+            self.show_info(key, meta + "\nVerschlüsselt – Inhalt kann nicht angezeigt werden.")
+            return
+        try:
+            head = arch.head(key, 512)
+            if is_zip_magic(head):
+                self.show_info(key, meta + "\nZIP-Archiv – Enter oder → öffnet es wie einen Ordner.")
+                return
+            if e.size > MAX_EDIT_SIZE:
+                self.show_info(key, meta + "\nZu groß für den eingebauten Editor – "
+                                           "mit e im externen Editor öffnen.\n\n" + hexdump(head))
+                return
+            data = arch.read(key)
+        except Exception as ex:
+            self.show_info(key, meta + f"\nFehler beim Lesen: {ex}")
+            return
+        decoded = decode_text(data)
+        if decoded is None:
+            self.show_info(key, meta + "\nBinärdatei – mit e im externen Editor öffnen.\n\n"
+                           + hexdump(data[:512]))
+            return
+        text, enc, bom = decoded
+        self.cur = Buffer(arch, key, text, enc, bom)
+        ed = self.editor
+        ed.load_text(text)
+        lang = LANGUAGES.get(os.path.splitext(key)[1].lower())
+        ed.language = lang if lang in ed.available_languages else None
+        ed.read_only = arch.read_only
+        ed.move_cursor((0, 0))
+        self.query_one(ContentSwitcher).current = "editor"
+
+    def buffer_dirty(self) -> bool:
+        return self.cur is not None and self.editor.text != self.cur.original
+
+    def update_status(self) -> None:
+        dirty = self.root.dirty or self.buffer_dirty()
+        self.sub_title = self.path + ("  ● ungespeichert" if dirty else "")
+        c = self.cur
+        if c is None:
+            return
+        e = c.archive.entries.get(c.name)
+        changed = self.buffer_dirty() or (e is not None and e.dirty)
+        nl = "CRLF" if "\r\n" in c.original else "LF"
+        info = Text()
+        if changed:
+            info.append("● ", style="bold yellow")
+        info.append(c.name, style="bold")
+        info.append(f"   {c.encoding}{' + BOM' if c.bom else ''} · {nl}", style="dim")
+        if c.archive.read_only:
+            info.append("   [nur lesen]", style="bold red")
+        self.query_one("#fileinfo", Static).update(info)
+
+    @on(TextArea.Changed, "#editor")
+    def _editor_changed(self, _event) -> None:
+        self.update_status()
+
+    def commit_editor(self) -> None:
+        """Übernimmt den Editorinhalt ins Archiv im Speicher (noch nicht auf die Platte)."""
+        c = self.cur
+        if c is None or c.archive.read_only:
+            return
+        text = self.editor.text
+        if text == c.original:
+            return
+        try:
+            data = c.bom + text.encode(c.encoding)
+        except UnicodeEncodeError:
+            self.notify(f"„{basename(c.name)}“ enthält Zeichen, die es in {c.encoding} nicht gibt "
+                        "– die Datei wird als UTF-8 gespeichert.", severity="warning")
+            c.encoding, c.bom = "utf-8", b""
+            data = text.encode("utf-8")
+        c.archive.set_data(c.name, data)
+        c.original = text
+        self.mark_row(c)
+
+    # --- Navigation ---------------------------------------------------------------------
+    def action_focus_list(self) -> None:
+        self.table.focus()
+
+    def action_open_selected(self) -> None:
+        key = self.current_key()
+        if key is None:
+            return
+        if key == "..":
+            self.action_go_up()
+            return
+        if key.endswith("/"):
+            self.reset_filter()
+            self.prefix = key
+            self.refresh_list(index=1)      # erster Eintrag unter „..“
+            return
+        arch = self.arch
+        e = arch.entries[key]
+        if e.child is None:
+            try:
+                if is_zip_magic(arch.head(key, 4)):
+                    e.child = Archive.from_bytes(arch.read(key), basename(key))
+            except Exception as ex:
+                self.notify(f"Konnte „{basename(key)}“ nicht als Archiv öffnen: {ex}",
+                            severity="error")
+        if e.child is not None:
+            self.reset_filter()
+            self.levels.append(Level(e.child, entry=key))
+            self.refresh_list(index=1)
+            if e.child.read_only:
+                self.notify(f"Nur lesen: Archiv {e.child.read_only_reason}.", severity="warning")
+            return
+        if self.query_one(ContentSwitcher).current == "editor":
+            self.editor.focus()
+
+    def action_go_up(self) -> None:
+        self.reset_filter()
+        if self.prefix:
+            old = self.prefix
+            self.prefix = parent_prefix(old)
+            self.refresh_list(select=old)
+        elif len(self.levels) > 1:
+            lvl = self.levels.pop()
+            self.refresh_list(select=lvl.entry)
+
+    # --- Filter -------------------------------------------------------------------------
+    def action_filter(self) -> None:
+        inp = self.query_one("#filter", FilterInput)
+        inp.add_class("visible")
+        inp.focus()
+
+    def reset_filter(self) -> None:
+        self.filter = ""
+        inp = self.query_one("#filter", FilterInput)
+        inp.value = ""
+        inp.remove_class("visible")
+
+    def action_clear_filter(self) -> None:
+        self.reset_filter()
+        self.refresh_list()
+        self.table.focus()
+
+    @on(Input.Changed, "#filter")
+    def _filter_changed(self, event: Input.Changed) -> None:
+        if event.value != self.filter:
+            self.filter = event.value
+            self.refresh_list(index=0)
+
+    @on(Input.Submitted, "#filter")
+    def _filter_submitted(self, _event) -> None:
+        self.table.focus()
+
+    # --- Änderungen an der Struktur -----------------------------------------------------
+    def writable(self) -> bool:
+        if self.arch.read_only:
+            self.notify(f"Schreibgeschützt: Archiv {self.arch.read_only_reason}.", severity="error")
+            return False
+        return True
+
+    def action_new_file(self) -> None:
+        if self.writable():
+            self.push_screen(InputScreen("Neue Datei", f"Name (relativ zu /{self.prefix}):"),
+                             lambda name: self._create(name, False))
+
+    def action_new_dir(self) -> None:
+        if self.writable():
+            self.push_screen(InputScreen("Neuer Ordner", f"Name (relativ zu /{self.prefix}):"),
+                             lambda name: self._create(name, True))
+
+    def _create(self, name: str | None, is_dir: bool) -> None:
+        if not name:
+            return
+        try:
+            path = resolve(self.prefix, name)
+            if is_dir:
+                self.arch.add_dir(path)
+            else:
+                self.arch.add_file(path)
+        except ArchiveError as ex:
+            self.notify(str(ex), severity="error")
+            return
+        self.reset_filter()
+        self.refresh_list(select=self.row_key_for(path + ("/" if is_dir else "")))
+        if not is_dir and self.cur is not None and self.cur.name == path:
+            self.editor.focus()
+
+    def action_rename(self) -> None:
+        key = self.current_key()
+        if key in (None, "..") or not self.writable():
+            return
+
+        def done(name: str | None) -> None:
+            if not name or name == basename(key):
+                return
+            self.commit_editor()
+            try:
+                new = self.arch.rename(key, resolve(self.prefix, name))
+            except ArchiveError as ex:
+                self.notify(str(ex), severity="error")
+                return
+            self.cur, self.shown = None, None
+            self.refresh_list(select=self.row_key_for(new), index=self.table.cursor_row)
+
+        self.push_screen(InputScreen("Umbenennen / Verschieben",
+                                     "Neuer Name (mit / verschieben, führendes / = Archivwurzel):",
+                                     basename(key)), done)
+
+    def action_delete(self) -> None:
+        key = self.current_key()
+        if key in (None, "..") or not self.writable():
+            return
+        row = self.table.cursor_row
+        if key.endswith("/"):
+            question = f"Ordner „{basename(key)}“ ({entries_text(self.arch.count_under(key))}) löschen?"
+        else:
+            question = f"„{basename(key)}“ löschen?"
+
+        def done(choice: str | None) -> None:
+            if choice != "yes":
+                return
+            if self.cur is not None and self.cur.archive is self.arch and \
+                    (self.cur.name == key or self.cur.name.startswith(key)):
+                self.cur = None
+            self.shown = None
+            self.arch.delete(key)
+            self.refresh_list(index=row)
+
+        self.push_screen(ChoiceScreen(question, [("yes", "Löschen", "error", "j"),
+                                                 ("no", "Abbrechen", "default", "n")]), done)
+
+    # --- Austausch mit der Platte -------------------------------------------------------
+    def start_dir(self) -> str:
+        return self.last_dir or os.path.dirname(os.path.realpath(self.path))
+
+    def action_import(self) -> None:
+        if self.writable():
+            self.push_screen(PathScreen("Importieren",
+                                        f"Datei oder Ordner von der Platte nach /{self.prefix} holen.",
+                                        self.start_dir()),
+                             lambda p: p and self.import_paths([p]))
+
+    def import_paths(self, paths: list[str]) -> None:
+        arch = self.arch
+        try:
+            files, dirs = build_import_plan(arch, self.prefix, paths)
+        except (ArchiveError, OSError) as ex:
+            self.notify(str(ex), severity="error")
+            return
+        if not files and not dirs:
+            self.notify("Nichts zu importieren.")
+            return
+        self.last_dir = os.path.dirname(paths[0].rstrip(os.sep))
+        conflicts = [t for t, _ in files if t in arch.entries]
+
+        def go(choice: str | None = "yes") -> None:
+            if choice != "yes":
+                return
+            self.commit_editor()
+            try:
+                apply_import(arch, files, dirs)
+            except (ArchiveError, OSError) as ex:
+                self.notify(f"Import fehlgeschlagen: {ex}", severity="error")
+                return
+            first = files[0][0] if files else dirs[0]
+            self.reset_filter()
+            self.refresh_list(select=self.row_key_for(first), force=True)
+            msg = plural(len(files), "Datei", "Dateien") + " importiert"
+            if conflicts:
+                msg += f", davon {len(conflicts)} ersetzt"
+            self.notify(msg + ".")
+
+        if conflicts:
+            self.push_screen(ChoiceScreen(
+                f"{plural(len(conflicts), 'Datei gibt', 'Dateien gibt')} es schon im Archiv "
+                f"(z. B. „{basename(conflicts[0])}“). Ersetzen?",
+                [("yes", "Ersetzen", "warning", "j"), ("no", "Abbrechen", "default", "n")]), go)
+        else:
+            go()
+
+    def handle_drop(self, text: str) -> None:
+        """Drag & Drop: Terminals fügen gezogene Dateien als Pfade ein."""
+        paths = parse_dropped(text)
+        if not paths:
+            self.notify("Der eingefügte Text ist kein vorhandener Pfad.", severity="warning")
+            return
+        if not self.writable():
+            return
+        names = "\n".join("  " + os.path.basename(p.rstrip(os.sep)) +
+                          ("/" if os.path.isdir(p) else "") for p in paths[:8])
+        if len(paths) > 8:
+            names += f"\n  … und {len(paths) - 8} weitere"
+        self.push_screen(ChoiceScreen(f"Nach /{self.prefix} importieren?\n{names}",
+                                      [("yes", "Importieren", "primary", "j"),
+                                       ("no", "Abbrechen", "default", "n")]),
+                         lambda c: c == "yes" and self.import_paths(paths))
+
+    def action_replace(self) -> None:
+        key = self.current_key()
+        if key in (None, "..") or key.endswith("/") or not self.writable():
+            return
+
+        def done(p: str | None) -> None:
+            if not p:
+                return
+            if not os.path.isfile(p):
+                self.notify("Bitte eine Datei wählen.", severity="error")
+                return
+            try:
+                with open(p, "rb") as f:
+                    data = f.read()
+            except OSError as ex:
+                self.notify(str(ex), severity="error")
+                return
+            self.last_dir = os.path.dirname(p)
+            self.commit_editor()
+            self.cur = None
+            self.arch.set_data(key, data)
+            self.refresh_list(select=key, force=True)
+            self.notify(f"„{basename(key)}“ ersetzt ({human_size(len(data))}).")
+
+        self.push_screen(PathScreen(f"„{basename(key)}“ ersetzen",
+                                    "Datei von der Platte wählen; ihr Inhalt ersetzt den Eintrag.",
+                                    self.start_dir()), done)
+
+    def action_export(self) -> None:
+        key = self.current_key()
+        if key in (None, ".."):
+            return
+
+        def done(dest: str | None) -> None:
+            if not dest:
+                return
+            self.commit_editor()
+            self.last_dir = dest
+            pairs, skipped = export_targets(self.arch, key, dest)
+            existing = [t for n, t in pairs
+                        if not self.arch.entries[n].is_dir and os.path.lexists(t)]
+
+            def go(choice: str | None = "yes") -> None:
+                if choice != "yes":
+                    return
+                try:
+                    n = write_export(self.arch, pairs, key, dest)
+                except Exception as ex:
+                    self.notify(f"Export fehlgeschlagen: {ex}", severity="error")
+                    return
+                msg = f"{plural(n, 'Datei', 'Dateien')} nach {dest} exportiert."
+                if skipped:
+                    msg += f" {skipped} mit unsicherem Pfad übersprungen."
+                self.notify(msg, severity="warning" if skipped else "information")
+
+            if existing:
+                self.push_screen(ChoiceScreen(
+                    f"{plural(len(existing), 'Datei gibt', 'Dateien gibt')} es in {dest} schon. "
+                    "Überschreiben?",
+                    [("yes", "Überschreiben", "warning", "j"), ("no", "Abbrechen", "default", "n")]),
+                    go)
+            else:
+                go()
+
+        self.push_screen(PathScreen(f"„{basename(key)}“ exportieren",
+                                    "Zielordner wählen (wird bei Bedarf angelegt).",
+                                    self.start_dir(), dirs_only=True), done)
+
+    def action_external_edit(self) -> None:
+        key = self.current_key()
+        if key in (None, "..") or key.endswith("/") or not self.writable():
+            return
+        self.commit_editor()
+        arch = self.arch
+        try:
+            data = arch.read(key)
+        except Exception as ex:
+            self.notify(f"Fehler beim Lesen: {ex}", severity="error")
+            return
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        tmpdir = tempfile.mkdtemp(prefix="zipnav-")
+        path = os.path.join(tmpdir, basename(key))
+        try:
+            with open(path, "wb") as f:
+                f.write(data)
+            try:
+                with self.suspend():
+                    subprocess.run(shlex.split(editor) + [path])
+            except Exception as ex:
+                self.notify(f"Editor „{editor}“ konnte nicht gestartet werden: {ex}",
+                            severity="error")
+                return
+            with open(path, "rb") as f:
+                new = f.read()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        if new != data:
+            arch.set_data(key, new)
+            self.refresh_list(select=key, force=True)
+            self.notify(f"„{basename(key)}“ übernommen.")
+
+    # --- Speichern / Beenden ------------------------------------------------------------
+    def action_save(self) -> bool:
+        self.commit_editor()
+        root = self.root
+        if root.read_only:
+            self.notify(f"Kann nicht speichern: Archiv {root.read_only_reason}.", severity="error")
+            return False
+        if not root.dirty:
+            self.notify("Keine Änderungen.")
+            return True
+        try:
+            root.save(self.path, self.backup)
+        except Exception as ex:
+            self.notify(f"Speichern fehlgeschlagen: {ex}", severity="error", timeout=10)
+            return False
+        self.notify(f"Gespeichert: {self.path}")
+        self.refresh_list()
+        self.update_status()
+        return True
+
+    async def action_quit(self) -> None:
+        self.commit_editor()
+        if not self.root.dirty:
+            self.exit()
+            return
+
+        def done(choice: str | None) -> None:
+            if choice == "save" and self.action_save():
+                self.exit()
+            elif choice == "discard":
+                self.exit()
+
+        self.push_screen(ChoiceScreen("Es gibt ungespeicherte Änderungen.",
+                                      [("save", "Speichern & beenden", "primary", "s"),
+                                       ("discard", "Verwerfen", "error", "v"),
+                                       ("cancel", "Abbrechen", "default", "a")]), done)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="zipnav", description="ZIP-Archive in einer TUI durchsuchen "
+                                 "und Textdateien darin bearbeiten.")
+    ap.add_argument("archive", help="ZIP-Datei (auch .jar, .war, .docx, …); existiert sie nicht, "
+                    "wird sie beim Speichern angelegt")
+    ap.add_argument("-b", "--backup", action="store_true",
+                    help="vor dem Speichern eine Sicherung ARCHIV.bak anlegen")
+    args = ap.parse_args()
+    if os.path.isdir(args.archive):
+        sys.exit(f"zipnav: {args.archive} ist ein Verzeichnis")
+    try:
+        app = ZipNavApp(args.archive, args.backup)
+    except (zipfile.BadZipFile, OSError) as ex:
+        sys.exit(f"zipnav: {args.archive}: {ex}")
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

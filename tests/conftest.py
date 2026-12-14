@@ -1,0 +1,32 @@
+import io
+import os
+import sys
+import zipfile
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+
+@pytest.fixture
+def sample_zip(tmp_path):
+    """Archiv mit allem, was beim Neuschreiben erhalten bleiben muss."""
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
+        z.writestr("app.properties", "greeting=hallo\n")
+    path = tmp_path / "sample.zip"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.comment = b"Archivkommentar"
+        z.writestr(zipfile.ZipInfo("mimetype", (2020, 1, 1, 0, 0, 0)), "application/epub+zip",
+                   compress_type=zipfile.ZIP_STORED)
+        z.writestr("README.md", "# Titel\r\nZeile zwei\r\n")
+        zi = zipfile.ZipInfo("src/Main.java", (2021, 5, 5, 12, 0, 0))
+        zi.comment = b"Eintragskommentar"
+        zi.external_attr = 0o100755 << 16
+        z.writestr(zi, "class Main {}\n", compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("docs/latin.txt", "Grüße aus Köln\n".encode("cp1252"))
+        z.writestr("lib/inner.jar", inner.getvalue())
+        z.writestr("bin/blob.bin", bytes(range(256)))
+        z.writestr(zipfile.ZipInfo("empty/"), b"")
+    return path

@@ -1,0 +1,116 @@
+"""Oberflächentests mit Textuals Pilot (laufen ohne echtes Terminal)."""
+import asyncio
+import io
+import zipfile
+
+from textual import events
+
+from zipnav import Coordinate, ZipNavApp
+
+
+def keys(app):
+    t = app.table
+    return [t.coordinate_to_cell_key(Coordinate(r, 0)).row_key.value for r in range(t.row_count)]
+
+
+def select(app, key):
+    app.table.move_cursor(row=keys(app).index(key))
+
+
+def run(coro):
+    asyncio.run(coro)
+
+
+def test_edit_text_keeps_encoding_and_line_endings(sample_zip):
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(120, 35)) as pilot:
+            select(app, "README.md")
+            await pilot.pause()
+            await pilot.press("enter", *"X", "escape")
+            select(app, "docs/")
+            await pilot.press("enter")
+            await pilot.pause()
+            select(app, "docs/latin.txt")
+            await pilot.pause()
+            assert app.cur.encoding == "cp1252"
+            app.editor.insert(" €", (0, 5))
+            await pilot.press("ctrl+s")
+            await pilot.pause()
+            assert not app.root.dirty
+    run(scenario())
+    with zipfile.ZipFile(sample_zip) as z:
+        assert z.read("README.md") == b"X# Titel\r\nZeile zwei\r\n"
+        assert z.read("docs/latin.txt") == "Grüße € aus Köln\n".encode("cp1252")
+
+
+def test_nested_jar_edit_and_new_file(sample_zip):
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(120, 35)) as pilot:
+            select(app, "lib/")
+            await pilot.press("enter")
+            await pilot.pause()
+            select(app, "lib/inner.jar")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert [lvl.entry for lvl in app.levels] == [None, "lib/inner.jar"]
+            select(app, "app.properties")
+            await pilot.pause()
+            app.editor.load_text("greeting=servus\n")
+            await pilot.press("n", *"conf/neu.txt", "enter")
+            await pilot.pause()
+            await pilot.press("ctrl+q")
+            await pilot.pause()
+            await pilot.press("s")                    # Speichern & beenden
+            await pilot.pause()
+    run(scenario())
+    with zipfile.ZipFile(sample_zip) as z:
+        inner = zipfile.ZipFile(io.BytesIO(z.read("lib/inner.jar")))
+        assert inner.read("app.properties") == b"greeting=servus\n"
+        assert "conf/neu.txt" in inner.namelist()
+        assert z.namelist()[0] == "mimetype"
+
+
+def test_drop_import_and_replace(sample_zip, tmp_path):
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    (disk / "a b.txt").write_text("gezogen\n")
+    (disk / "ersatz.bin").write_bytes(b"\x00NEU")
+
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(120, 35)) as pilot:
+            app.table.focus()
+            app.table.post_message(events.Paste(f"'{disk / 'a b.txt'}' "))
+            await pilot.pause()
+            await pilot.press("j")
+            await pilot.pause()
+            assert "a b.txt" in keys(app)
+            select(app, "bin/")
+            await pilot.press("enter")
+            await pilot.pause()
+            select(app, "bin/blob.bin")
+            await pilot.press("R")
+            await pilot.pause()
+            app.screen.query_one("#path").value = str(disk / "ersatz.bin")
+            await pilot.press("enter", "ctrl+s")
+            await pilot.pause()
+    run(scenario())
+    with zipfile.ZipFile(sample_zip) as z:
+        assert z.read("a b.txt") == b"gezogen\n"
+        assert z.read("bin/blob.bin") == b"\x00NEU"
+
+
+def test_delete_needs_confirmation(sample_zip):
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(120, 35)) as pilot:
+            select(app, "src/")
+            await pilot.press("d", "n")
+            await pilot.pause()
+            assert "src/" in keys(app)
+            await pilot.press("d", "j")
+            await pilot.pause()
+            assert "src/" not in keys(app)
+    run(scenario())

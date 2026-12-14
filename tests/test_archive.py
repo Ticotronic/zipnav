@@ -1,0 +1,168 @@
+"""Tests für das Archiv-Modell und die Hilfsfunktionen (ohne Oberfläche)."""
+import io
+import os
+import shutil
+import subprocess
+import zipfile
+
+import pytest
+
+import zipnav
+from zipnav import Archive, ArchiveError
+
+
+def entries(path):
+    with zipfile.ZipFile(path) as z:
+        assert z.testzip() is None
+        return {i.filename: i for i in z.infolist()}, z.namelist(), z.comment
+
+
+def test_unchanged_roundtrip_keeps_metadata(sample_zip, tmp_path):
+    before, order_before, _ = entries(sample_zip)
+    arch = Archive.open_path(str(sample_zip))
+    arch.structure_dirty = True                       # Neuschreiben erzwingen
+    out = tmp_path / "out.zip"
+    arch.save(str(out))
+    after, order_after, comment = entries(out)
+    assert order_after == order_before
+    assert comment == b"Archivkommentar"
+    for name, b in before.items():
+        a = after[name]
+        assert (a.compress_type, a.date_time, a.external_attr, a.comment, a.CRC) == \
+               (b.compress_type, b.date_time, b.external_attr, b.comment, b.CRC), name
+
+
+def test_set_data_touches_only_that_entry(sample_zip):
+    arch = Archive.open_path(str(sample_zip))
+    arch.set_data("README.md", b"neu")
+    arch.save(str(sample_zip))
+    after, _, _ = entries(sample_zip)
+    with zipfile.ZipFile(sample_zip) as z:
+        assert z.read("README.md") == b"neu"
+    assert after["src/Main.java"].date_time == (2021, 5, 5, 12, 0, 0)
+    assert after["README.md"].date_time != (1980, 1, 1, 0, 0, 0)
+
+
+def test_nested_archive_changes_reach_parent_and_survive_second_save(sample_zip):
+    arch = Archive.open_path(str(sample_zip))
+    e = arch.entries["lib/inner.jar"]
+    e.child = Archive.from_bytes(arch.read("lib/inner.jar"), "inner.jar")
+    e.child.set_data("app.properties", b"greeting=servus\n")
+    e.child.add_file("conf/neu.txt", b"Hallo")
+    assert arch.dirty
+    arch.save(str(sample_zip))
+    assert not arch.dirty
+    arch.set_data("README.md", b"zweites Speichern")
+    arch.save(str(sample_zip))
+    with zipfile.ZipFile(sample_zip) as z:
+        inner = zipfile.ZipFile(io.BytesIO(z.read("lib/inner.jar")))
+        assert inner.read("app.properties") == b"greeting=servus\n"
+        assert inner.read("conf/neu.txt") == b"Hallo"
+        assert z.read("README.md") == b"zweites Speichern"
+
+
+def test_rename_dir_keeps_order_and_rejects_conflicts(sample_zip):
+    arch = Archive.open_path(str(sample_zip))
+    order = list(arch.entries)
+    assert arch.rename("src/", "source") == "source/"
+    assert list(arch.entries) == [n.replace("src/", "source/") for n in order]
+    with pytest.raises(ArchiveError):
+        arch.rename("docs/", "source")
+    with pytest.raises(ArchiveError):
+        arch.rename("source/", "source/sub")
+
+
+def test_delete_last_file_keeps_folder(sample_zip):
+    arch = Archive.open_path(str(sample_zip))
+    arch.delete("bin/blob.bin")
+    assert "bin/" in arch.entries
+    arch.delete("docs/")
+    assert not arch.path_exists("docs")
+
+
+def test_new_archive_is_created_on_save(tmp_path):
+    path = tmp_path / "neu.zip"
+    arch = Archive.open_path(str(path))
+    arch.add_file("a/b.txt", b"inhalt")
+    arch.save(str(path), backup=True)
+    with zipfile.ZipFile(path) as z:
+        assert z.read("a/b.txt") == b"inhalt"
+    assert not os.path.exists(str(path) + ".bak")
+
+
+def test_backup_and_file_mode(sample_zip):
+    os.chmod(sample_zip, 0o640)
+    original = sample_zip.read_bytes()
+    arch = Archive.open_path(str(sample_zip))
+    arch.set_data("README.md", b"x")
+    arch.save(str(sample_zip), backup=True)
+    assert (sample_zip.parent / "sample.zip.bak").read_bytes() == original
+    assert os.stat(sample_zip).st_mode & 0o777 == 0o640
+
+
+@pytest.mark.skipif(not shutil.which("zip"), reason="zip-Programm fehlt")
+def test_encrypted_archive_is_read_only(tmp_path):
+    (tmp_path / "geheim.txt").write_text("x")
+    subprocess.run(["zip", "-q", "-P", "pw", "enc.zip", "geheim.txt"], cwd=tmp_path, check=True)
+    arch = Archive.open_path(str(tmp_path / "enc.zip"))
+    assert arch.read_only
+    with pytest.raises(ArchiveError):
+        arch.add_file("neu.txt")
+
+
+@pytest.mark.parametrize("data,enc", [
+    ("Grüße\r\n".encode("utf-8"), "utf-8"),
+    ("Grüße\n".encode("cp1252"), "cp1252"),
+    (b"\xef\xbb\xbfmit BOM\n", "utf-8"),
+    ("UTF-16 ✓\n".encode("utf-16"), None),
+])
+def test_decode_text_roundtrip(data, enc):
+    text, encoding, bom = zipnav.decode_text(data)
+    if enc:
+        assert encoding == enc
+    assert bom + text.encode(encoding) == data
+
+
+def test_decode_text_rejects_binary():
+    assert zipnav.decode_text(bytes(range(256))) is None
+
+
+def test_import_keeps_mode_and_reports_folder_conflict(tmp_path):
+    src = tmp_path / "tools"
+    (src / "leer").mkdir(parents=True)
+    (src / "run.sh").write_text("#!/bin/sh\n")
+    os.chmod(src / "run.sh", 0o755)
+    arch = Archive(None, "x")
+    files, dirs = zipnav.build_import_plan(arch, "", [str(src)])
+    zipnav.apply_import(arch, files, dirs)
+    assert arch.entries["tools/run.sh"].info.external_attr >> 16 == 0o100755
+    assert "tools/leer/" in arch.entries
+    other = tmp_path / "x" / "tools"
+    other.parent.mkdir()
+    other.write_text("Datei statt Ordner")
+    with pytest.raises(ArchiveError):
+        zipnav.build_import_plan(arch, "", [str(other)])
+
+
+def test_export_skips_path_traversal(tmp_path):
+    evil = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil, "w") as z:
+        z.writestr("pkg/ok.txt", "ok")
+        z.writestr("pkg/../../ausbruch.txt", "böse")
+    arch = Archive.open_path(str(evil))
+    dest = tmp_path / "out"
+    pairs, skipped = zipnav.export_targets(arch, "pkg/", str(dest))
+    assert skipped == 1
+    zipnav.write_export(arch, pairs, "pkg/", str(dest))
+    assert (dest / "pkg" / "ok.txt").read_text() == "ok"
+    assert not (tmp_path / "ausbruch.txt").exists()
+
+
+def test_parse_dropped(tmp_path):
+    a = tmp_path / "a b.txt"
+    a.write_text("x")
+    b = tmp_path / "c"
+    b.mkdir()
+    assert zipnav.parse_dropped(f"'{a}' '{b}' ") == [str(a), str(b)]
+    assert zipnav.parse_dropped(f"file://{str(a).replace(' ', '%20')}") == [str(a)]
+    assert zipnav.parse_dropped("irgendein Text") is None
