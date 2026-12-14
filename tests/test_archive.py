@@ -166,3 +166,18 @@ def test_parse_dropped(tmp_path):
     assert zipnav.parse_dropped(f"'{a}' '{b}' ") == [str(a), str(b)]
     assert zipnav.parse_dropped(f"file://{str(a).replace(' ', '%20')}") == [str(a)]
     assert zipnav.parse_dropped("irgendein Text") is None
+
+
+def test_search_finds_text_names_and_nested(sample_zip):
+    arch = Archive.open_path(str(sample_zip))
+    hits = list(zipnav.search_archive(arch, zipnav.make_matcher("greeting")))
+    assert [(h.chain, h.line, h.col) for h in hits] == [(("lib/inner.jar", "app.properties"), 0, 0)]
+    hits = list(zipnav.search_archive(arch, zipnav.make_matcher("köln")))
+    assert hits[0].chain == ("docs/latin.txt",)              # cp1252, ohne Groß/klein
+    assert not list(zipnav.search_archive(arch, zipnav.make_matcher("köln", case=True)))
+    names = [h.chain for h in zipnav.search_archive(arch, zipnav.make_matcher("MANIFEST"))]
+    assert ("lib/inner.jar", "META-INF/MANIFEST.MF") in names
+    hits = list(zipnav.search_archive(arch, zipnav.make_matcher(r"Zeile \w+", regex=True)))
+    assert (hits[0].line, hits[0].length) == (1, 10)
+    with pytest.raises(ArchiveError):
+        zipnav.make_matcher("(", regex=True)

@@ -8,6 +8,8 @@ Archiven, etwa einem `.jar` in einem `.zip`.
   `.zip`, `.docx`, `.epub`, …) öffnet man mit Enter.
 - **Eingebauter Editor** mit Syntax-Highlighting. Zeichenkodierung (UTF-8, UTF-16 mit BOM,
   cp1252/Latin-1) und Zeilenenden (CRLF/LF) jeder Datei bleiben erhalten.
+- **Inhaltssuche** über das ganze Archiv, auch in verschachtelten Archiven, wahlweise mit
+  Groß/klein und regulären Ausdrücken. Enter auf einem Treffer springt direkt zur Zeile.
 - **Austausch mit der Platte:** Dateien und Ordner importieren, Einträge durch Dateien
   ersetzen (z. B. Binaries) und exportieren. Dateien lassen sich auch per Drag & Drop aus dem
   Dateimanager ins Terminal ziehen.
@@ -59,6 +61,7 @@ zipnav -b archiv.zip    # vor dem Speichern archiv.zip.bak anlegen
 | x | markierte Datei oder Ordner auf die Platte exportieren |
 | e | im externen Editor (`$VISUAL`/`$EDITOR`) öffnen |
 | / | Liste filtern |
+| s, Strg+F | im ganzen Archiv suchen (Dateinamen und Inhalte) |
 | ?, F1 | alle Tasten anzeigen |
 
 Änderungen im Editor übernimmt zipnav automatisch, sobald man zu einer anderen Datei wechselt.

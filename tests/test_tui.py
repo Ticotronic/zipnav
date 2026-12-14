@@ -114,3 +114,24 @@ def test_delete_needs_confirmation(sample_zip):
             await pilot.pause()
             assert "src/" not in keys(app)
     run(scenario())
+
+
+def test_search_jumps_into_nested_archive(sample_zip):
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.press("s")
+            await pilot.pause()
+            await pilot.press(*"hallo", "enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert len(app.screen.hits) == 1
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            assert [lvl.entry for lvl in app.levels] == [None, "lib/inner.jar"]
+            assert app.focused is app.editor
+            assert app.editor.selected_text == "hallo"
+            await pilot.press("escape", "s")          # Suchbegriff bleibt erhalten
+            await pilot.pause()
+            assert app.screen.query_one("#query").value == "hallo"
+    run(scenario())

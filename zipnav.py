@@ -18,6 +18,7 @@ import argparse
 import codecs
 import io
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -29,6 +30,7 @@ import time
 import urllib.parse
 import zipfile
 from dataclasses import dataclass
+from typing import Callable, Iterator
 
 try:
     from rich.text import Text
@@ -39,8 +41,11 @@ try:
     from textual.coordinate import Coordinate
     from textual.screen import ModalScreen
     from textual.suggester import Suggester
-    from textual.widgets import (Button, ContentSwitcher, DataTable, DirectoryTree, Footer,
-                                 Header, Input, Label, Static, TextArea)
+    from textual.widgets import (Button, Checkbox, ContentSwitcher, DataTable, DirectoryTree,
+                                 Footer, Header, Input, Label, OptionList, Static, TextArea)
+    from textual.widgets.option_list import Option
+    from textual.widgets.text_area import Selection
+    from textual.worker import get_current_worker
 except ImportError:  # pragma: no cover
     sys.exit("zipnav braucht das Paket 'textual':  pip install 'textual[syntax]'")
 
@@ -532,6 +537,67 @@ def plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
+def dir_of(name: str) -> str:
+    """Ordner, in dem ein Eintrag liegt („a/b/c.txt“ → „a/b/“)."""
+    head = name.rstrip("/").rpartition("/")[0]
+    return head + "/" if head else ""
+
+
+@dataclass
+class Hit:
+    chain: tuple[str, ...]      # Einträge von der Wurzel bis zur Datei, verschachtelte Archive dazwischen
+    line: int | None            # 0-basiert; None = Treffer im Dateinamen
+    col: int = 0
+    length: int = 0
+    text: str = ""
+
+
+def make_matcher(query: str, regex: bool = False,
+                 case: bool = False) -> Callable[[str], Iterator[tuple[int, int]]]:
+    try:
+        pattern = re.compile(query if regex else re.escape(query), 0 if case else re.IGNORECASE)
+    except re.error as ex:
+        raise ArchiveError(f"Ungültiger regulärer Ausdruck: {ex}") from None
+
+    def find(s: str) -> Iterator[tuple[int, int]]:
+        for m in pattern.finditer(s):
+            if m.end() > m.start():
+                yield m.start(), m.end() - m.start()
+    return find
+
+
+def search_archive(arch: Archive, matcher, chain: tuple[str, ...] = (),
+                   cancelled: Callable[[], bool] = lambda: False) -> Iterator[Hit]:
+    """Durchsucht Dateinamen und Textinhalte, auch in verschachtelten Archiven."""
+    for name, e in list(arch.entries.items()):
+        if cancelled():
+            return
+        if e.is_dir:
+            continue
+        path = chain + (name,)
+        for col, length in matcher(name):
+            yield Hit(path, None, col, length, name)
+            break
+        try:
+            if e.child is not None:
+                yield from search_archive(e.child, matcher, path, cancelled)
+                continue
+            if is_zip_magic(arch.head(name, 4)):
+                child = Archive.from_bytes(arch.read(name), basename(name))
+                yield from search_archive(child, matcher, path, cancelled)
+                continue
+            if e.size > MAX_EDIT_SIZE:
+                continue
+            decoded = decode_text(arch.read(name))
+        except Exception:          # kaputte oder verschlüsselte Einträge überspringen
+            continue
+        if decoded is None:
+            continue
+        for i, line in enumerate(decoded[0].splitlines()):   # wie der Editor Zeilen zählt
+            for col, length in matcher(line):
+                yield Hit(path, i, col, length, line)
+
+
 # --------------------------------------------------------------------------------------------
 # Dialoge
 # --------------------------------------------------------------------------------------------
@@ -696,6 +762,140 @@ class PathScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class SearchScreen(ModalScreen[Hit | None]):
+    """Sucht im ganzen Archiv; Enter auf einem Treffer springt dorthin."""
+    MAX_HITS = 2000
+    BINDINGS = [Binding("escape", "cancel", "Schließen"),
+                Binding("ctrl+t", "toggle('case')", "Groß/klein"),
+                Binding("ctrl+g", "toggle('regex')", "Regex")]
+
+    def __init__(self, root: Archive, query: str = "", case: bool = False, regex: bool = False):
+        super().__init__()
+        self.root = root
+        self._query, self._case, self._regex = query, case, regex
+        self.hits: list[Hit] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog picker"):
+            yield Label(Text("Im Archiv suchen", style="bold"))
+            yield Label(Text("Durchsucht Dateinamen und Textdateien, auch in verschachtelten "
+                             "Archiven. Enter startet die Suche, ↓ wechselt zu den Treffern.",
+                             style="dim"))
+            with Horizontal(id="searchrow"):
+                yield Input(value=self._query, placeholder="Suchbegriff …", id="query")
+                yield Checkbox("Groß/klein", self._case, id="case")
+                yield Checkbox("Regex", self._regex, id="regex")
+            yield Label("", id="searchstatus")
+            yield OptionList(id="results")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#query", Input).focus()
+        if self._query:
+            self.start_search()
+
+    def action_toggle(self, which: str) -> None:
+        box = self.query_one(f"#{which}", Checkbox)
+        box.value = not box.value
+
+    @on(Checkbox.Changed)
+    def _option_changed(self, _event) -> None:
+        if self.query_one("#query", Input).value:
+            self.start_search()
+
+    @on(Input.Submitted, "#query")
+    def _submit(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.start_search()
+
+    def on_key(self, event) -> None:
+        if event.key == "down" and isinstance(self.focused, Input) and self.hits:
+            event.stop()
+            results = self.query_one(OptionList)
+            results.focus()
+            if results.highlighted is None:
+                results.highlighted = 0
+
+    def start_search(self) -> None:
+        query = self.query_one("#query", Input).value
+        case = self.query_one("#case", Checkbox).value
+        regex = self.query_one("#regex", Checkbox).value
+        self.app.search_state = (query, case, regex)
+        results = self.query_one(OptionList)
+        results.clear_options()
+        self.hits = []
+        if not query:
+            self.set_status("")
+            return
+        try:
+            matcher = make_matcher(query, regex, case)
+        except ArchiveError as ex:
+            self.set_status(str(ex), error=True)
+            return
+        self.set_status("Suche läuft …")
+        self.run_worker(lambda: self._search(matcher), thread=True, exclusive=True,
+                        group="search")
+
+    def _search(self, matcher) -> None:
+        worker = get_current_worker()
+        batch: list[Hit] = []
+        count = 0
+        for hit in search_archive(self.root, matcher, cancelled=lambda: worker.is_cancelled):
+            batch.append(hit)
+            count += 1
+            if len(batch) >= 100:
+                self.app.call_from_thread(self._add_hits, batch, False)
+                batch = []
+            if count >= self.MAX_HITS:
+                break
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._add_hits, batch, True)
+
+    def _add_hits(self, hits: list[Hit], done: bool) -> None:
+        self.hits.extend(hits)
+        self.query_one(OptionList).add_options([Option(self.render_hit(h)) for h in hits])
+        files = len({h.chain for h in self.hits})
+        status = f"{plural(len(self.hits), 'Treffer', 'Treffer')} in {plural(files, 'Datei', 'Dateien')}"
+        if not done:
+            status += " … sucht weiter"
+        elif len(self.hits) >= self.MAX_HITS:
+            status += f" (bei {self.MAX_HITS} abgebrochen)"
+        elif not self.hits:
+            status = "Keine Treffer."
+        self.set_status(status)
+
+    def set_status(self, text: str, error: bool = False) -> None:
+        self.query_one("#searchstatus", Label).update(
+            Text(text, style="bold red" if error else "dim"))
+
+    @staticmethod
+    def render_hit(hit: Hit) -> Text:
+        t = Text()
+        for i, part in enumerate(hit.chain):
+            if i:
+                t.append(" › ", style="dim")
+            t.append(part, style="magenta" if i < len(hit.chain) - 1 else "cyan")
+        if hit.line is None:
+            t.append("  (Dateiname)", style="dim")
+            return t
+        t.append(f":{hit.line + 1}", style="yellow")
+        start = max(0, hit.col - 40)
+        snippet = hit.text[start:hit.col + hit.length + 80].replace("\t", " ")
+        t.append("  " + ("…" if start else ""))
+        offset = len(t) + hit.col - start
+        t.append(snippet)
+        t.stylize("bold reverse", offset, offset + hit.length)
+        return t
+
+    @on(OptionList.OptionSelected, "#results")
+    def _selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.hits[event.option_index])
+
+    def action_cancel(self) -> None:
+        self.workers.cancel_group(self, "search")
+        self.dismiss(None)
+
+
 # --------------------------------------------------------------------------------------------
 # Widgets
 # --------------------------------------------------------------------------------------------
@@ -719,6 +919,7 @@ class FileList(DataTable):
         Binding("x", "app.export", "Export"),
         Binding("e", "app.external_edit", "$EDITOR"),
         Binding("slash", "app.filter", "Filter"),
+        Binding("s,ctrl+f", "app.search", "Suchen"),
         Binding("question_mark,f1", "app.show_help_panel", "Hilfe"),
         Binding("q", "app.quit", "Beenden", show=False),
     ]
@@ -769,10 +970,16 @@ class ZipNavApp(App):
     InputScreen, ChoiceScreen { align: center middle; }
     .dialog { width: 70; max-width: 95%; height: auto; border: thick $primary;
               background: $surface; padding: 1 2; }
+    .dialog Label { width: 100%; }
     .buttons { height: auto; margin-top: 1; align-horizontal: right; }
     .buttons Button { margin-left: 1; }
     .picker { width: 90%; max-width: 130; height: 85%; }
     #tree { height: 1fr; margin-top: 1; }
+    #searchrow { height: auto; margin-top: 1; }
+    #searchrow Input { width: 1fr; }
+    #searchrow Checkbox { width: auto; }
+    #searchstatus { height: 1; margin: 1 0 0 1; }
+    #results { height: 1fr; }
     """
     BINDINGS = [
         Binding("ctrl+s", "save", "Speichern", priority=True),
@@ -788,6 +995,7 @@ class ZipNavApp(App):
         self.shown: tuple[int, str | None] | None = None
         self.filter = ""
         self.last_dir: str | None = None
+        self.search_state: tuple[str, bool, bool] = ("", False, False)
 
     # --- Bequemlichkeiten ---------------------------------------------------------------
     @property
@@ -1081,6 +1289,51 @@ class ZipNavApp(App):
         elif len(self.levels) > 1:
             lvl = self.levels.pop()
             self.refresh_list(select=lvl.entry)
+
+    def open_location(self, chain: tuple[str, ...], line: int | None = None, col: int = 0,
+                      length: int = 0) -> bool:
+        """Springt zu einem Eintrag; chain führt durch verschachtelte Archive."""
+        self.commit_editor()
+        self.reset_filter()
+        del self.levels[1:]
+        try:
+            for name in chain[:-1]:
+                lvl = self.levels[-1]
+                e = lvl.archive.entries[name]
+                if e.child is None:
+                    e.child = Archive.from_bytes(lvl.archive.read(name), basename(name))
+                lvl.prefix = dir_of(name)
+                self.levels.append(Level(e.child, entry=name))
+            target = chain[-1]
+            if not target.endswith("/") and target not in self.arch.entries:
+                raise KeyError(target)
+        except Exception as ex:
+            self.notify(f"„{'/'.join(chain)}“ nicht gefunden ({ex}).", severity="error")
+            self.refresh_list()
+            return False
+        if target.endswith("/"):
+            self.prefix = target
+            self.refresh_list(index=1)
+            return True
+        self.prefix = dir_of(target)
+        self.refresh_list(select=target)
+        if line is not None and self.cur is not None and self.cur.name == target:
+            ed = self.editor
+            line = min(line, ed.document.line_count - 1)
+            ed.focus()
+            ed.selection = Selection((line, col), (line, col + length))
+            ed.scroll_cursor_visible(center=True)
+        return True
+
+    def action_search(self) -> None:
+        self.commit_editor()
+        query, case, regex = self.search_state
+
+        def done(hit: Hit | None) -> None:
+            if hit is not None:
+                self.open_location(hit.chain, hit.line, hit.col, hit.length)
+
+        self.push_screen(SearchScreen(self.root, query, case, regex), done)
 
     # --- Filter -------------------------------------------------------------------------
     def action_filter(self) -> None:
