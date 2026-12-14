@@ -289,3 +289,53 @@ def test_save_clears_undo(sample_zip):
             await pilot.pause()
             assert not app.undo_stack and not app.root.dirty
     run(scenario())
+
+
+def test_multi_select_delete_move_export(sample_zip, tmp_path):
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(120, 35)) as pilot:
+            select(app, "bin/")
+            await pilot.press("space")                          # bin/ markiert, Cursor weiter
+            select(app, "README.md")
+            await pilot.press("space")
+            await pilot.pause()
+            assert app.marks == {"bin/", "README.md"}
+            assert "2 markiert" in str(app.query_one("#crumbs").render())
+            await pilot.press("d", "j")
+            await pilot.pause()
+            assert not app.root.path_exists("bin") and "README.md" not in app.root.entries
+            assert not app.marks
+            await pilot.press("u")                              # ein Schritt holt beide zurück
+            await pilot.pause()
+            assert app.root.path_exists("bin") and "README.md" in app.root.entries
+
+            select(app, "docs/")
+            await pilot.press("space")
+            select(app, "src/")
+            await pilot.press("space", "r")
+            await pilot.pause()
+            app.screen.query_one("Input").value = "alt/zeug"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert "alt/zeug/docs/latin.txt" in app.root.entries
+            assert "alt/zeug/src/Main.java" in app.root.entries
+            assert app.current_key() is not None
+
+            select(app, "alt/")
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("enter")                          # in alt/zeug/
+            await pilot.pause()
+            await pilot.press("ctrl+a")
+            assert app.marks == {"alt/zeug/docs/", "alt/zeug/src/"}
+            await pilot.press("x")
+            await pilot.pause()
+            app.screen.query_one("#path").value = str(tmp_path / "out")
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("escape")                         # Markierung aufheben
+            assert not app.marks
+    run(scenario())
+    assert (tmp_path / "out" / "docs" / "latin.txt").exists()
+    assert (tmp_path / "out" / "src" / "Main.java").exists()

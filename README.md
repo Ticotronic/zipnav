@@ -77,6 +77,7 @@ zipnav app.jar/BOOT-INF/classes/application.yml        # Archiv und Pfad in eine
 | n / N | neue Datei / neuer Ordner (Pfade wie `conf/app.yml` möglich) |
 | r, F2 | umbenennen oder verschieben |
 | d, Entf | löschen |
+| Leertaste / Strg+A / Esc | markieren / alle markieren / Markierung aufheben. Löschen, Export und Umbenennen (= Verschieben in einen Ordner) wirken dann auf alle markierten |
 | u, Strg+Z / Strg+Y | in der Liste: letzte Änderung rückgängig machen / wiederholen |
 | i | Datei oder Ordner von der Platte importieren |
 | R | markierte Datei durch eine Datei von der Platte ersetzen |

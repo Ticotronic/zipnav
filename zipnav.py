@@ -1133,24 +1133,27 @@ class FileList(DataTable):
         self.app.handle_drop(event.text)
 
     BINDINGS = [
+        Binding("question_mark,f1", "app.show_help_panel", "Hilfe"),
+        Binding("s,ctrl+f", "app.search", "Suchen"),
+        Binding("space", "app.toggle_mark", "Markieren"),
+        Binding("n", "app.new_file", "Neue Datei"),
+        Binding("r,f2", "app.rename", "Umbenennen"),
+        Binding("d,delete", "app.delete", "Löschen"),
+        Binding("u,ctrl+z", "app.undo", "Rückgängig"),
+        Binding("c", "app.review", "Änderungen"),
+        Binding("i", "app.import", "Import"),
+        Binding("x", "app.export", "Export"),
+        Binding("R", "app.replace", "Ersetzen"),
+        Binding("N", "app.new_dir", "Neuer Ordner"),
+        Binding("e", "app.external_edit", "$EDITOR"),
+        Binding("slash", "app.filter", "Filter"),
+        Binding("ctrl+y", "app.redo", "Wiederholen", show=False),
+        Binding("ctrl+a", "app.mark_all", "Alle markieren", show=False),
+        Binding("escape", "app.clear_marks", "Markierung weg", show=False),
         Binding("right,l", "app.open_selected", "Öffnen", show=False),
         Binding("left,backspace,h", "app.go_up", "Hoch", show=False),
         Binding("j", "cursor_down", show=False),
         Binding("k", "cursor_up", show=False),
-        Binding("n", "app.new_file", "Neue Datei"),
-        Binding("N", "app.new_dir", "Neuer Ordner"),
-        Binding("r,f2", "app.rename", "Umbenennen"),
-        Binding("d,delete", "app.delete", "Löschen"),
-        Binding("i", "app.import", "Import"),
-        Binding("R", "app.replace", "Ersetzen"),
-        Binding("x", "app.export", "Export"),
-        Binding("e", "app.external_edit", "$EDITOR"),
-        Binding("slash", "app.filter", "Filter"),
-        Binding("s,ctrl+f", "app.search", "Suchen"),
-        Binding("c", "app.review", "Änderungen"),
-        Binding("u,ctrl+z", "app.undo", "Rückgängig"),
-        Binding("ctrl+y", "app.redo", "Wiederholen", show=False),
-        Binding("question_mark,f1", "app.show_help_panel", "Hilfe"),
         Binding("q", "app.quit", "Beenden", show=False),
     ]
 
@@ -1271,6 +1274,8 @@ class ZipNavApp(App):
         self.last_dir: str | None = None
         self.search_state: tuple[str, bool, bool] = ("", False, False)
         self.find_origin: tuple[int, int] = (0, 0)
+        self.marks: set[str] = set()
+        self.marks_ctx: tuple[int, str] | None = None
         self.undo_stack: list[UndoStep] = []
         self.redo_stack: list[UndoStep] = []
 
@@ -1317,6 +1322,7 @@ class ZipNavApp(App):
 
     def on_mount(self) -> None:
         t = self.table
+        t.add_column(" ", key="sel", width=1)
         t.add_column(" ", key="mark", width=1)
         t.add_column("Name", key="name")
         t.add_column("Größe", key="size")
@@ -1354,9 +1360,14 @@ class ZipNavApp(App):
         old_row = t.cursor_row
         t.clear()
         arch, prefix = self.arch, self.prefix
+        if self.marks_ctx != (id(arch), prefix):            # Markierungen gelten pro Ordner
+            self.marks.clear()
+            self.marks_ctx = (id(arch), prefix)
         mark = lambda dirty: Text("●" if dirty else " ", style="bold yellow")  # noqa: E731
+        sel = lambda key: Text("✓" if key in self.marks else " ", style="bold green")  # noqa: E731
         if prefix or len(self.levels) > 1:
-            t.add_row(mark(False), Text("..", style="bold"), Text(""), Text(""), key="..")
+            t.add_row(sel(".."), mark(False), Text("..", style="bold"), Text(""), Text(""),
+                      key="..")
         dirs, dirty_dirs, files = arch.listdir(prefix)
         flt = self.filter.lower()
         for d in sorted(dirs, key=str.lower):
@@ -1364,7 +1375,7 @@ class ZipNavApp(App):
             if flt and flt not in name.lower():
                 continue
             e = dirs[d]
-            t.add_row(mark(d in dirty_dirs), Text(name + "/", style="bold cyan"),
+            t.add_row(sel(d), mark(d in dirty_dirs), Text(name + "/", style="bold cyan"),
                       Text(entries_text(arch.count_under(d)), style="dim", justify="right"),
                       Text(fmt_dt(e.info.date_time) if e else "", style="dim"), key=d)
         for path, e in sorted(files, key=lambda f: f[0].lower()):
@@ -1372,10 +1383,11 @@ class ZipNavApp(App):
             if flt and flt not in name.lower():
                 continue
             nested = e.child is not None or os.path.splitext(name)[1].lower() in ARCHIVE_EXTS
-            t.add_row(mark(e.dirty or (e.child is not None and e.child.dirty)),
+            t.add_row(sel(path), mark(e.dirty or (e.child is not None and e.child.dirty)),
                       Text(name + (" ⧉" if nested else ""), style="magenta" if nested else ""),
                       Text(human_size(e.size), justify="right"),
                       Text(fmt_dt(e.info.date_time), style="dim"), key=path)
+        self.marks &= set(dirs) | {f for f, _e in files}     # weg sind weg
         self.update_crumbs()
         if t.row_count == 0:
             self.show_preview(None, force)
@@ -1406,6 +1418,8 @@ class ZipNavApp(App):
             crumbs.append(p, style=style)
         if self.arch.read_only:
             crumbs.append("  [nur lesen]", style="bold red")
+        if self.marks:
+            crumbs.append(f"   ✓ {len(self.marks)} markiert (Esc hebt auf)", style="bold green")
         self.query_one("#crumbs", Static).update(crumbs)
 
     def mark_row(self, buf: Buffer) -> None:
@@ -1621,6 +1635,43 @@ class ZipNavApp(App):
                 self.open_location(hit.chain, hit.line, hit.col, hit.length)
 
         self.push_screen(SearchScreen(self.root, query, case, regex), done)
+
+    # --- Mehrfachauswahl ---------------------------------------------------------------
+    def selected_keys(self) -> list[str]:
+        """Markierte Einträge, sonst der Eintrag unter dem Cursor."""
+        if self.marks:
+            return sorted(self.marks, key=str.lower)
+        key = self.current_key()
+        return [] if key in (None, "..") else [key]
+
+    def _set_mark(self, key: str, on: bool) -> None:
+        (self.marks.add if on else self.marks.discard)(key)
+        try:
+            self.table.update_cell(key, "sel", Text("✓" if on else " ", style="bold green"))
+        except Exception:
+            pass
+
+    def action_toggle_mark(self) -> None:
+        key = self.current_key()
+        if key in (None, ".."):
+            return
+        self._set_mark(key, key not in self.marks)
+        self.table.action_cursor_down()
+        self.update_crumbs()
+
+    def action_mark_all(self) -> None:
+        t = self.table
+        keys = [t.coordinate_to_cell_key(Coordinate(r, 0)).row_key.value for r in range(t.row_count)]
+        keys = [k for k in keys if k != ".."]
+        on = not set(keys) <= self.marks
+        for k in keys:
+            self._set_mark(k, on)
+        self.update_crumbs()
+
+    def action_clear_marks(self) -> None:
+        for k in list(self.marks):
+            self._set_mark(k, False)
+        self.update_crumbs()
 
     # --- Rückgängig / Wiederholen ------------------------------------------------------
     def location(self) -> tuple[tuple[str, ...], str]:
@@ -1863,6 +1914,9 @@ class ZipNavApp(App):
             self.editor.focus()
 
     def action_rename(self) -> None:
+        if len(self.marks) > 1:
+            self.move_marked()
+            return
         key = self.current_key()
         if key in (None, "..") or not self.writable():
             return
@@ -1885,25 +1939,78 @@ class ZipNavApp(App):
                                      "Neuer Name (mit / verschieben, führendes / = Archivwurzel):",
                                      basename(key)), done)
 
+    def move_marked(self) -> None:
+        if not self.writable():
+            return
+        keys = self.selected_keys()
+
+        def done(name: str | None) -> None:
+            if not name:
+                return
+            try:
+                target = "" if name.strip() == "/" else resolve(self.prefix, name) + "/"
+            except ArchiveError as ex:
+                self.notify(str(ex), severity="error")
+                return
+            moves = [(k, target + basename(k) + ("/" if k.endswith("/") else "")) for k in keys]
+            moves = [(k, n) for k, n in moves if k != n]
+            for k, n in moves:
+                if n.startswith(k):
+                    self.notify(f"„{basename(k)}“ kann nicht in sich selbst verschoben werden.",
+                                severity="error")
+                    return
+                if self.arch.path_exists(n):
+                    self.notify(f"„{n}“ existiert bereits.", severity="error")
+                    return
+            if not moves:
+                return
+            self.commit_editor()
+            self.record(f"Verschieben ({plural(len(moves), 'Eintrag', 'Einträge')})")
+            try:
+                for k, n in moves:
+                    self.arch.rename(k, n)
+            except ArchiveError as ex:                  # alles oder nichts
+                step = self.undo_stack.pop()
+                self.arch.entries, self.arch.structure_dirty = step.entries, step.structure_dirty
+                self.notify(str(ex), severity="error")
+                return
+            self.marks.clear()
+            self.cur, self.shown = None, None
+            self.refresh_list(index=self.table.cursor_row)
+            self.notify(f"{plural(len(moves), 'Eintrag', 'Einträge')} nach /{target} verschoben.")
+
+        self.push_screen(InputScreen(f"{plural(len(keys), 'Eintrag', 'Einträge')} verschieben",
+                                     f"Zielordner (relativ zu /{self.prefix}, „/“ = Archivwurzel; "
+                                     "wird bei Bedarf angelegt):"), done)
+
     def action_delete(self) -> None:
-        key = self.current_key()
-        if key in (None, "..") or not self.writable():
+        keys = self.selected_keys()
+        if not keys or not self.writable():
             return
         row = self.table.cursor_row
-        if key.endswith("/"):
+        key = keys[0]
+        if len(keys) > 1:
+            question = f"{plural(len(keys), 'markierten Eintrag', 'markierte Einträge')} löschen?"
+            label = f"Löschen ({plural(len(keys), 'Eintrag', 'Einträge')})"
+        elif key.endswith("/"):
             question = f"Ordner „{basename(key)}“ ({entries_text(self.arch.count_under(key))}) löschen?"
+            label = f"Löschen von „{basename(key)}“"
         else:
             question = f"„{basename(key)}“ löschen?"
+            label = f"Löschen von „{basename(key)}“"
 
         def done(choice: str | None) -> None:
             if choice != "yes":
                 return
             if self.cur is not None and self.cur.archive is self.arch and \
-                    (self.cur.name == key or self.cur.name.startswith(key)):
+                    any(self.cur.name == k or self.cur.name.startswith(k) for k in keys):
                 self.cur = None
             self.shown = None
-            self.record(f"Löschen von „{basename(key)}“")
-            self.arch.delete(key)
+            self.record(label)
+            for k in keys:
+                if self.arch.path_exists(k):
+                    self.arch.delete(k)
+            self.marks.clear()
             self.refresh_list(index=row)
 
         self.push_screen(ChoiceScreen(question, [("yes", "Löschen", "error", "j"),
@@ -2006,8 +2113,8 @@ class ZipNavApp(App):
                                     self.start_dir()), done)
 
     def action_export(self) -> None:
-        key = self.current_key()
-        if key in (None, ".."):
+        keys = self.selected_keys()
+        if not keys:
             return
 
         def done(dest: str | None) -> None:
@@ -2015,15 +2122,19 @@ class ZipNavApp(App):
                 return
             self.commit_editor()
             self.last_dir = dest
-            pairs, skipped = export_targets(self.arch, key, dest)
-            existing = [t for n, t in pairs
+            plan, skipped = [], 0
+            for key in keys:
+                pairs, skip = export_targets(self.arch, key, dest)
+                plan.append((key, pairs))
+                skipped += skip
+            existing = [t for _key, pairs in plan for n, t in pairs
                         if not self.arch.entries[n].is_dir and os.path.lexists(t)]
 
             def go(choice: str | None = "yes") -> None:
                 if choice != "yes":
                     return
                 try:
-                    n = write_export(self.arch, pairs, key, dest)
+                    n = sum(write_export(self.arch, pairs, key, dest) for key, pairs in plan)
                 except Exception as ex:
                     self.notify(f"Export fehlgeschlagen: {ex}", severity="error")
                     return
@@ -2041,7 +2152,9 @@ class ZipNavApp(App):
             else:
                 go()
 
-        self.push_screen(PathScreen(f"„{basename(key)}“ exportieren",
+        what = f"„{basename(keys[0])}“" if len(keys) == 1 else \
+            plural(len(keys), "markierten Eintrag", "markierte Einträge")
+        self.push_screen(PathScreen(f"{what} exportieren",
                                     "Zielordner wählen (wird bei Bedarf angelegt).",
                                     self.start_dir(), dirs_only=True), done)
 
