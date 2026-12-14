@@ -1096,7 +1096,24 @@ class FileList(DataTable):
 
 
 class Editor(TextArea):
-    BINDINGS = [Binding("escape", "app.focus_list", "Zur Liste")]
+    BINDINGS = [Binding("escape", "app.focus_list", "Zur Liste"),
+                Binding("ctrl+f", "app.find", "Suchen"),
+                Binding("ctrl+h,ctrl+r", "app.find_replace", "Ersetzen"),
+                Binding("f3", "app.find_next", show=False),
+                Binding("shift+f3", "app.find_prev", show=False)]
+
+
+class FindBar(Horizontal):
+    """Suchleiste über dem Editor (Strg+F), mit Ersetzen-Feld (Strg+H)."""
+    BINDINGS = [Binding("escape", "app.find_close", "Schließen"),
+                Binding("down,f3", "app.find_next", "Nächster"),
+                Binding("up,shift+f3", "app.find_prev", "Vorheriger"),
+                Binding("ctrl+r", "app.replace_all", "Alle ersetzen")]
+
+    def compose(self) -> ComposeResult:
+        yield Input(placeholder="Suchen … (Großbuchstaben = genau)", id="find")
+        yield Input(placeholder="Ersetzen durch … (Enter = einzeln)", id="replace")
+        yield Label("", id="findcount")
 
 
 class FilterInput(Input):
@@ -1136,6 +1153,12 @@ class ZipNavApp(App):
     FileList { height: 1fr; }
     #fileinfo { height: 1; padding: 0 1; background: $boost; }
     #switch { height: 1fr; }
+    FindBar { height: auto; display: none; }
+    FindBar.visible { display: block; }
+    FindBar #replace { display: none; }
+    FindBar.replace #replace { display: block; }
+    FindBar Input { width: 1fr; }
+    #findcount { width: auto; min-width: 12; padding: 1 1; }
     #info { padding: 1 2; }
     InputScreen, ChoiceScreen { align: center middle; }
     .dialog { width: 70; max-width: 95%; height: auto; border: thick $primary;
@@ -1170,6 +1193,7 @@ class ZipNavApp(App):
         self.filter = ""
         self.last_dir: str | None = None
         self.search_state: tuple[str, bool, bool] = ("", False, False)
+        self.find_origin: tuple[int, int] = (0, 0)
 
     # --- Bequemlichkeiten ---------------------------------------------------------------
     @property
@@ -1205,6 +1229,7 @@ class ZipNavApp(App):
                 yield FileList(id="files", cursor_type="row")
             with Vertical(id="right"):
                 yield Static(id="fileinfo")
+                yield FindBar(id="findbar")
                 with ContentSwitcher(initial="info", id="switch"):
                     yield Editor.code_editor("", id="editor")
                     with VerticalScroll(id="info"):
@@ -1326,6 +1351,7 @@ class ZipNavApp(App):
             return
         self.commit_editor()
         self.shown, self.cur = ident, None
+        self.query_one(FindBar).remove_class("visible")
         arch = self.arch
         if key is None:
             self.show_info("", "Leerer Ordner.\n\nn = neue Datei, N = neuer Ordner")
@@ -1508,6 +1534,139 @@ class ZipNavApp(App):
                 self.open_location(hit.chain, hit.line, hit.col, hit.length)
 
         self.push_screen(SearchScreen(self.root, query, case, regex), done)
+
+    # --- Suchen und Ersetzen im Editor -------------------------------------------------
+    def editor_active(self) -> bool:
+        return self.cur is not None and self.query_one(ContentSwitcher).current == "editor"
+
+    def action_find(self, replace: bool = False) -> None:
+        if not self.editor_active():
+            return
+        if replace and self.cur.archive.read_only:
+            self.notify("Nur lesen – Ersetzen ist hier nicht möglich.", severity="error")
+            replace = False
+        bar = self.query_one(FindBar)
+        bar.add_class("visible")
+        bar.set_class(replace, "replace")
+        find = self.query_one("#find", Input)
+        selected = self.editor.selected_text
+        sel = self.editor.selection
+        self.find_origin = min(sel.start, sel.end)
+        if selected and "\n" not in selected:
+            find.value = selected
+        find.focus()
+        self.goto_match(include_current=True)
+
+    def action_find_replace(self) -> None:
+        self.action_find(replace=True)
+
+    def action_find_close(self) -> None:
+        self.query_one(FindBar).remove_class("visible")
+        if self.editor_active():
+            self.editor.focus()
+
+    def find_pattern(self) -> re.Pattern | None:
+        query = self.query_one("#find", Input).value
+        if not query:
+            return None
+        flags = 0 if any(ch.isupper() for ch in query) else re.IGNORECASE   # „smartcase“
+        return re.compile(re.escape(query), flags)
+
+    def find_matches(self) -> list[tuple[int, int, int]]:
+        pattern = self.find_pattern()
+        if pattern is None:
+            return []
+        return [(i, m.start(), m.end() - m.start())
+                for i, line in enumerate(self.editor.document.lines)
+                for m in pattern.finditer(line)]
+
+    def goto_match(self, forward: bool = True, include_current: bool = False,
+                   origin: tuple[int, int] | None = None) -> bool:
+        if not self.editor_active():
+            return False
+        count = self.query_one("#findcount", Label)
+        matches = self.find_matches()
+        if not matches:
+            has_query = bool(self.query_one("#find", Input).value)
+            count.update(Text("keine Treffer" if has_query else "", style="red"))
+            return False
+        ed = self.editor
+        if origin is None:
+            sel = ed.selection
+            origin = self.find_origin if include_current else min(sel.start, sel.end)
+        if forward:
+            idx = next((i for i, (l, c, _n) in enumerate(matches)
+                        if (l, c) > origin or (include_current and (l, c) == origin)), 0)
+        else:
+            idx = next((i for i in range(len(matches) - 1, -1, -1)
+                        if matches[i][:2] < origin), len(matches) - 1)
+        line, col, length = matches[idx]
+        ed.selection = Selection((line, col), (line, col + length))
+        ed.scroll_cursor_visible(center=True)
+        count.update(Text(f"{idx + 1}/{len(matches)}"))
+        return True
+
+    @on(Input.Changed, "#find")
+    def _find_changed(self, _event) -> None:
+        self.goto_match(include_current=True)
+
+    @on(Input.Submitted, "#find")
+    def _find_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.action_find_next()
+
+    def action_find_next(self) -> None:
+        if not self.query_one("#find", Input).value:
+            self.action_find()
+            return
+        if self.goto_match(forward=True):
+            self.find_origin = min(self.editor.selection.start, self.editor.selection.end)
+
+    def action_find_prev(self) -> None:
+        if not self.query_one("#find", Input).value:
+            self.action_find()
+            return
+        if self.goto_match(forward=False):
+            self.find_origin = min(self.editor.selection.start, self.editor.selection.end)
+
+    @on(Input.Submitted, "#replace")
+    def _replace_one(self, event: Input.Submitted) -> None:
+        """Enter im Ersetzen-Feld: markierten Treffer ersetzen, dann zum nächsten."""
+        event.stop()
+        if not self.editor_active() or self.cur.archive.read_only:
+            return
+        ed = self.editor
+        start, end = sorted((ed.selection.start, ed.selection.end))
+        current = (start[0], start[1], end[1] - start[1]) if start[0] == end[0] else None
+        if current in self.find_matches():
+            result = ed.replace(event.value, start, end)
+            self.find_origin = result.end_location
+            self.goto_match(include_current=True)
+        else:
+            self.action_find_next()
+
+    def action_replace_all(self) -> None:
+        if not self.editor_active() or self.cur.archive.read_only:
+            return
+        if not self.query_one(FindBar).has_class("replace"):
+            return
+        pattern = self.find_pattern()
+        if pattern is None:
+            return
+        replacement = self.query_one("#replace", Input).value
+        ed = self.editor
+        lines = ed.document.lines
+        total = sum(len(pattern.findall(line)) for line in lines)
+        if not total:
+            self.notify("Keine Treffer.")
+            return
+        cursor = ed.cursor_location
+        ed.replace("\n".join(pattern.sub(lambda _m: replacement, line) for line in lines),
+                   (0, 0), ed.document.end)       # ein Schritt, mit Strg+Z rückgängig
+        row = min(cursor[0], ed.document.line_count - 1)
+        ed.move_cursor((row, min(cursor[1], len(ed.document.get_line(row)))))
+        self.goto_match(include_current=True, origin=ed.cursor_location)
+        self.notify(f"{plural(total, 'Treffer', 'Treffer')} ersetzt.")
 
     # --- Filter -------------------------------------------------------------------------
     def action_filter(self) -> None:

@@ -8,6 +8,7 @@ Archiven, etwa einem `.jar` in einem `.zip`.
   `.zip`, `.docx`, `.epub`, …) öffnet man mit Enter.
 - **Eingebauter Editor** mit Syntax-Highlighting. Zeichenkodierung (UTF-8, UTF-16 mit BOM,
   cp1252/Latin-1) und Zeilenenden (CRLF/LF) jeder Datei bleiben erhalten.
+- **Suchen und Ersetzen im Editor** (Strg+F / Strg+H), einzeln oder alles auf einmal.
 - **Inhaltssuche** über das ganze Archiv, auch in verschachtelten Archiven, wahlweise mit
   Groß/klein und regulären Ausdrücken. Enter auf einem Treffer springt direkt zur Zeile.
 - **Änderungsübersicht vor dem Speichern:** Strg+S zeigt zuerst, was neu, gelöscht, geändert
@@ -53,6 +54,11 @@ zipnav -b archiv.zip    # vor dem Speichern archiv.zip.bak anlegen
 | Enter, → (l) | Ordner/Archiv öffnen bzw. in den Editor springen |
 | ←, Backspace (h) | eine Ebene hoch |
 | Esc | aus dem Editor zurück in die Liste |
+| Strg+F | im Editor: Suchleiste (Großbuchstaben im Suchbegriff = genaue Schreibweise) |
+| Strg+H, Strg+R | im Editor: Suchen und Ersetzen |
+| Enter, ↓, F3 / ↑, Umschalt+F3 | in der Suchleiste: nächster / vorheriger Treffer |
+| Enter im Ersetzen-Feld | markierten Treffer ersetzen und zum nächsten springen |
+| Strg+R in der Suchleiste | alle Treffer ersetzen (mit Strg+Z rückgängig) |
 | Strg+S | Änderungen anzeigen; ein zweites Strg+S (oder s) speichert alle Ebenen |
 | c | Änderungen anzeigen, ohne zu speichern |
 | Strg+Q, q | beenden (fragt bei ungespeicherten Änderungen) |

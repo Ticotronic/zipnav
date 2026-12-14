@@ -160,3 +160,47 @@ def test_review_lists_changes_and_escape_does_not_save(sample_zip):
             assert app.root.dirty
     run(scenario())
     assert sample_zip.read_bytes() == before
+
+
+def test_find_and_replace_in_editor(tmp_path):
+    path = tmp_path / "f.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("a.txt", "Foo foo\r\nbar FOO\r\nfoo\r\n")
+
+    async def scenario():
+        app = ZipNavApp(str(path))
+        async with app.run_test(size=(120, 35)) as pilot:
+            await pilot.pause()
+            await pilot.press("enter", "ctrl+f", *"foo")
+            await pilot.pause()
+            ed = app.editor
+            assert (ed.selection.start, ed.selected_text) == ((0, 0), "Foo")   # ohne Groß/klein
+            assert str(app.query_one("#findcount").render()) == "1/4"
+            await pilot.press("enter", "enter", "enter", "enter")             # Umlauf zum Anfang
+            assert ed.selection.start == (0, 0)
+            await pilot.press("up")
+            assert ed.selection.start == (2, 0)
+            app.query_one("#find").value = "FOO"                              # Großbuchstaben = genau
+            await pilot.pause()
+            assert str(app.query_one("#findcount").render()) == "1/1"
+            await pilot.press("escape")
+            assert app.focused is ed
+            ed.move_cursor((0, 0))
+            await pilot.press("ctrl+h")
+            app.query_one("#find").value = "foo"
+            await pilot.pause()
+            await pilot.press("tab", *"baz", "enter")                         # einzeln ersetzen
+            await pilot.pause()
+            assert ed.document.lines[0] == "baz foo"
+            assert ed.selection.start == (0, 4)                               # nächster markiert
+            await pilot.press("ctrl+r")                                       # alle ersetzen
+            await pilot.pause()
+            assert ed.text == "baz baz\r\nbar baz\r\nbaz\r\n"
+            await pilot.press("escape", "ctrl+z")
+            assert ed.text == "baz foo\r\nbar FOO\r\nfoo\r\n"
+            await pilot.press("ctrl+y")
+            await pilot.press("ctrl+s", "s")
+            await pilot.pause()
+    run(scenario())
+    with zipfile.ZipFile(path) as z:
+        assert z.read("a.txt") == b"baz baz\r\nbar baz\r\nbaz\r\n"
