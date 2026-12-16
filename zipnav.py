@@ -940,6 +940,48 @@ def write_export(arch: Archive, pairs: list[tuple[str, str]], key: str, dest: st
     return written
 
 
+def packed_size(e: Entry) -> int | None:
+    """Komprimierte Größe, solange der Eintrag unverändert aus der Datei stammt."""
+    if e.src is None or e.data is not None or e.dirty or \
+            (e.child is not None and e.child.dirty) or e.is_dir:
+        return None
+    return e.src.compress_size
+
+
+def saving(e: Entry) -> float | None:
+    """Ersparnis durch Kompression, 0.62 = 62 % kleiner."""
+    packed = packed_size(e)
+    if packed is None or e.size == 0:
+        return None
+    return 1 - packed / e.size
+
+
+def packed_text(e: Entry) -> str:
+    packed, rate = packed_size(e), saving(e)
+    if packed is None:
+        return "–"
+    pct = 0 if rate is None else round(rate * 100)
+    return human_size(packed) + (f" −{pct} %" if pct > 0 else f" +{-pct} %" if pct < 0 else "")
+
+
+# Sortierung der Liste: Schlüssel → (Spalte, Beschriftung, absteigend als Vorgabe)
+SORTS = {"name": ("name", "Name", False), "size": ("size", "Größe", True),
+         "saving": ("packed", "Ersparnis", True), "date": ("date", "Datum", True)}
+SORT_ORDER = ["name", "size", "saving", "date"]
+
+
+def sort_files(files: list[tuple[str, Entry]], mode: str, desc: bool) -> list[tuple[str, Entry]]:
+    """Sortiert Dateien; Einträge ohne Wert (z. B. ohne gepackte Größe) stehen immer am Ende."""
+    by_name = sorted(files, key=lambda f: f[0].lower())
+    if mode == "name":
+        return list(reversed(by_name)) if desc else by_name
+    value = {"size": lambda e: e.size, "saving": saving,
+             "date": lambda e: tuple(e.info.date_time)}[mode]
+    known = [f for f in by_name if value(f[1]) is not None]
+    unknown = [f for f in by_name if value(f[1]) is None]
+    return sorted(known, key=lambda f: value(f[1]), reverse=desc) + unknown
+
+
 def plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
@@ -1775,6 +1817,8 @@ class FileList(DataTable):
         Binding("c", "app.review", "Änderungen"),
         Binding("v", "app.compare", "Vergleichen"),
         Binding("m", "app.compression", "Kompression"),
+        Binding("o", "app.sort_next", "Sortierung"),
+        Binding("O", "app.sort_reverse", "Umkehren", show=False),
         Binding("i", "app.import", "Import"),
         Binding("x", "app.export", "Export"),
         Binding("R", "app.replace", "Ersetzen"),
@@ -1921,6 +1965,7 @@ class ZipNavApp(App):
         self.find_origin: tuple[int, int] = (0, 0)
         self.class_shown: str | None = None
         self.javap_shown = False
+        self.sort_mode, self.sort_desc = "name", False
         self.marks: set[str] = set()
         self.marks_ctx: tuple[int, str] | None = None
         self.undo_stack: list[UndoStep] = []
@@ -1969,11 +2014,6 @@ class ZipNavApp(App):
 
     def on_mount(self) -> None:
         t = self.table
-        t.add_column(" ", key="sel", width=1)
-        t.add_column(" ", key="mark", width=1)
-        t.add_column("Name", key="name")
-        t.add_column("Größe", key="size")
-        t.add_column("Geändert", key="date")
         self.refresh_list()
         t.focus()
         if self.root.zf is None:
@@ -2007,7 +2047,15 @@ class ZipNavApp(App):
         t = self.table
         old = self.current_key()
         old_row = t.cursor_row
-        t.clear()
+        t.clear(columns=True)
+        column, _label, _desc = SORTS[self.sort_mode]
+        arrow = " ▼" if self.sort_desc else " ▲"
+        t.add_column(" ", key="sel", width=1)
+        t.add_column(" ", key="mark", width=1)
+        for key, label in (("name", "Name"), ("size", "Größe"), ("packed", "Gepackt"),
+                           ("date", "Geändert")):
+            t.add_column(Text(label + (arrow if key == column else ""),
+                              style="bold" if key == column else ""), key=key)
         arch, prefix = self.arch, self.prefix
         if self.marks_ctx != (id(arch), prefix):            # Markierungen gelten pro Ordner
             self.marks.clear()
@@ -2016,18 +2064,19 @@ class ZipNavApp(App):
         sel = lambda key: Text("✓" if key in self.marks else " ", style="bold green")  # noqa: E731
         if prefix or len(self.levels) > 1:
             t.add_row(sel(".."), mark(False), Text("..", style="bold"), Text(""), Text(""),
-                      key="..")
+                      Text(""), key="..")
         dirs, dirty_dirs, files = arch.listdir(prefix)
         flt = self.filter.lower()
-        for d in sorted(dirs, key=str.lower):
+        dir_desc = self.sort_mode == "name" and self.sort_desc
+        for d in sorted(dirs, key=str.lower, reverse=dir_desc):
             name = d[len(prefix):-1]
             if flt and flt not in name.lower():
                 continue
             e = dirs[d]
             t.add_row(sel(d), mark(d in dirty_dirs), Text(name + "/", style="bold cyan"),
                       Text(entries_text(arch.count_under(d)), style="dim", justify="right"),
-                      Text(fmt_dt(e.info.date_time) if e else "", style="dim"), key=d)
-        for path, e in sorted(files, key=lambda f: f[0].lower()):
+                      Text(""), Text(fmt_dt(e.info.date_time) if e else "", style="dim"), key=d)
+        for path, e in sort_files(files, self.sort_mode, self.sort_desc):
             name = path[len(prefix):]
             if flt and flt not in name.lower():
                 continue
@@ -2035,6 +2084,7 @@ class ZipNavApp(App):
             t.add_row(sel(path), mark(e.dirty or (e.child is not None and e.child.dirty)),
                       Text(name + (" ⧉" if nested else ""), style="magenta" if nested else ""),
                       Text(human_size(e.size), justify="right"),
+                      Text(packed_text(e), style="dim", justify="right"),
                       Text(fmt_dt(e.info.date_time), style="dim"), key=path)
         self.marks &= set(dirs) | {f for f, _e in files}     # weg sind weg
         self.update_crumbs()
@@ -2116,7 +2166,7 @@ class ZipNavApp(App):
     def _preview_file(self, arch: Archive, key: str) -> None:
         e = arch.entries[key]
         meta = (f"Größe: {human_size(e.size)}\n"
-                f"Komprimiert: {human_size(e.src.compress_size) if e.src and not e.dirty else '–'}\n"
+                f"Komprimiert: {packed_text(e)}\n"
                 f"Methode: {COMPRESSION_NAMES.get(e.info.compress_type, e.info.compress_type)}\n"
                 f"Geändert: {fmt_dt(e.info.date_time)}\n")
         if e.src is not None and e.src.flag_bits & 0x1:
@@ -2342,6 +2392,32 @@ class ZipNavApp(App):
                 self.open_location(hit.chain, hit.line, hit.col, hit.length)
 
         self.push_screen(SearchScreen(self.root, query, case, regex), done)
+
+    # --- Sortierung --------------------------------------------------------------------
+    def set_sort(self, mode: str, desc: bool | None = None) -> None:
+        self.sort_mode = mode
+        self.sort_desc = SORTS[mode][2] if desc is None else desc
+        self.refresh_list()
+        order = "absteigend" if self.sort_desc else "aufsteigend"
+        self.notify(f"Sortiert nach {SORTS[mode][1]}, {order}.", timeout=2)
+
+    def action_sort_next(self) -> None:
+        i = SORT_ORDER.index(self.sort_mode)
+        self.set_sort(SORT_ORDER[(i + 1) % len(SORT_ORDER)])
+
+    def action_sort_reverse(self) -> None:
+        self.set_sort(self.sort_mode, not self.sort_desc)
+
+    @on(DataTable.HeaderSelected, "#files")
+    def _header_selected(self, event: DataTable.HeaderSelected) -> None:
+        mode = {"name": "name", "size": "size", "packed": "saving",
+                "date": "date"}.get(event.column_key.value)
+        if mode is None:
+            return
+        if mode == self.sort_mode:
+            self.set_sort(mode, not self.sort_desc)
+        else:
+            self.set_sort(mode)
 
     # --- Mehrfachauswahl ---------------------------------------------------------------
     def selected_keys(self) -> list[str]:

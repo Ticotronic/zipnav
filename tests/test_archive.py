@@ -342,3 +342,27 @@ def test_set_compression(sample_zip):
         assert z.getinfo("docs/latin.txt").compress_type == zipfile.ZIP_STORED
         assert z.read("docs/latin.txt") == "Grüße aus Köln\n".encode("cp1252")
     assert zipnav.collect_changes(arch) == []
+
+
+def test_sort_files_and_packed(tmp_path):
+    path = tmp_path / "s.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(zipfile.ZipInfo("b.txt", (2021, 1, 1, 0, 0, 0)), "x" * 1000,
+                   compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr(zipfile.ZipInfo("A.bin", (2023, 1, 1, 0, 0, 0)), bytes(range(256)) * 2,
+                   compress_type=zipfile.ZIP_STORED)
+        z.writestr(zipfile.ZipInfo("c.txt", (2022, 1, 1, 0, 0, 0)), "hallo",
+                   compress_type=zipfile.ZIP_DEFLATED)
+    arch = Archive.open_path(str(path))
+    arch.add_file("neu.txt", b"0123456789" * 200)                # ohne gepackte Größe
+    files = list(arch.entries.items())
+    order = lambda mode, desc: [n for n, _e in zipnav.sort_files(files, mode, desc)]
+    assert order("name", False) == ["A.bin", "b.txt", "c.txt", "neu.txt"]
+    assert order("name", True) == ["neu.txt", "c.txt", "b.txt", "A.bin"]
+    assert order("size", True) == ["neu.txt", "b.txt", "A.bin", "c.txt"]
+    assert order("saving", True) == ["b.txt", "A.bin", "c.txt", "neu.txt"]   # neu.txt: unbekannt
+    assert order("saving", False)[-1] == "neu.txt"                         # unbekannt immer hinten
+    assert order("date", True)[:3] == ["neu.txt", "A.bin", "c.txt"]
+    assert zipnav.packed_text(arch.entries["A.bin"]) == "512 B"
+    assert zipnav.packed_text(arch.entries["b.txt"]) == "11 B −99 %"
+    assert zipnav.packed_text(arch.entries["neu.txt"]) == "–"

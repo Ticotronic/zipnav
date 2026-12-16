@@ -480,3 +480,30 @@ def test_compression_dialog_review_and_undo(sample_zip):
     with zipfile.ZipFile(sample_zip) as z:
         assert z.getinfo("docs/latin.txt").compress_type == zipfile.ZIP_STORED
         assert z.getinfo("mimetype").compress_type == zipfile.ZIP_STORED
+
+
+def test_sort_keys_and_header_click(sample_zip):
+    from textual.widgets import DataTable
+
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(140, 35)) as pilot:
+            await pilot.pause()
+            files = lambda: [k for k in keys(app) if not k.endswith("/")]     # noqa: E731
+            labels = lambda: [str(c.label) for c in app.table.columns.values()]  # noqa: E731
+            assert files() == ["mimetype", "README.md"] and "Name ▲" in labels()
+            await pilot.press("o")                             # Größe, absteigend
+            await pilot.pause()
+            assert app.sort_mode == "size" and files() == ["README.md", "mimetype"]
+            assert "Größe ▼" in labels()
+            await pilot.press("O")                             # umkehren
+            await pilot.pause()
+            assert files() == ["mimetype", "README.md"]
+            assert keys(app)[:2] == ["bin/", "docs/"]          # Ordner bleiben nach Namen
+            t = app.table
+            t.post_message(DataTable.HeaderSelected(t, t.columns[list(t.columns)[5]].key, 5,
+                                                    t.columns[list(t.columns)[5]].label))
+            await pilot.pause()
+            assert app.sort_mode == "date" and "Geändert ▼" in labels()
+            assert "Gepackt" in labels()
+    run(scenario())
