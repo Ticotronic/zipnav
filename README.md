@@ -127,22 +127,22 @@ Auf die Platte geschrieben wird erst mit Strg+S. Ein ● markiert, was noch nich
 - Geöffnete verschachtelte Archive liegen vollständig im Arbeitsspeicher.
 - Beim Export werden Einträge mit unsicheren Pfaden (`../`, absolute Pfade) übersprungen.
 
-## Integration in Nemo (Cinnamon)
+## Integration in Nemo (Cinnamon) und „Öffnen mit“
 
-`~/.local/share/nemo/actions/zipnav.nemo_action` fügt „Mit zipnav öffnen“ ins Kontextmenü ein.
-Den Pfad zu `zipnav` musst du an dein System anpassen:
-
-```ini
-[Nemo Action]
-Active=true
-Name=Mit zipnav öffnen
-Comment=%f in zipnav öffnen
-Exec=gnome-terminal -- /home/DEIN_NAME/.local/bin/zipnav %F
-Icon-Name=package-x-generic
-Selection=s
-Extensions=zip;jar;war;ear;aar;apk;epub;whl;docx;xlsx;pptx;odt;ods;odp;
-Quote=double
+```bash
+zipnav --install-nemo-action
 ```
+
+Das legt zwei Dateien an: `~/.local/share/nemo/actions/zipnav.nemo_action` für den Eintrag
+„Mit zipnav öffnen“ im Rechtsklick-Menü und `~/.local/share/applications/zipnav.desktop`, damit
+zipnav unter „Öffnen mit“ erscheint und sich als Standard für ZIP- und JAR-Dateien wählen lässt.
+Den Pfad zu zipnav und das Terminal erkennt der Befehl selbst. Ein anderes Terminal gibst du mit
+`--terminal` vor, z. B. `--terminal kitty` oder `--terminal "xfce4-terminal -x"`. Eine
+vorhandene fremde Datei gleichen Namens wird als `.bak` gesichert.
+
+Nemo erkennt den Eintrag meist sofort, sonst einmal `nemo -q` ausführen. Entfernen geht mit
+`zipnav --uninstall-nemo-action`. Nach einem Umzug von zipnav (z. B. von einer Installation
+im venv zu pipx) den Befehl einfach noch einmal ausführen.
 
 ## Entwicklung
 

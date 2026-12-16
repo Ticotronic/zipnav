@@ -3593,6 +3593,104 @@ class ZipNavApp(App):
                                        ("cancel", "Abbrechen", "default", "a")]), done)
 
 
+# --- Einrichtung für den Dateimanager ------------------------------------------------------
+
+# Terminals in der Reihenfolge, in der sie gesucht werden, mit den Argumenten vor dem Befehl
+TERMINALS = [("gnome-terminal", ["--"]), ("kgx", ["--"]), ("ptyxis", ["--"]),
+             ("konsole", ["-e"]), ("xfce4-terminal", ["-x"]), ("mate-terminal", ["-x"]),
+             ("kitty", []), ("alacritty", ["-e"]), ("wezterm", ["start", "--"]),
+             ("foot", []), ("xterm", ["-e"])]
+INTEGRATION_MARK = "# Angelegt von zipnav --install-nemo-action"
+NEMO_EXTENSIONS = "zip;jar;war;ear;aar;apk;epub;whl;docx;xlsx;pptx;odt;ods;odp;"
+MIME_TYPES = ("application/zip;application/java-archive;application/x-java-archive;"
+              "application/epub+zip;application/vnd.android.package-archive;")
+
+
+def find_terminal(override: str | None = None) -> list[str] | None:
+    if override:
+        return shlex.split(override)
+    for name, args in TERMINALS:
+        path = shutil.which(name)
+        if path:
+            return [path] + args
+    return None
+
+
+def zipnav_command() -> list[str]:
+    """So wird zipnav gerade aufgerufen, als absolute Pfade."""
+    script = os.path.abspath(sys.argv[0])
+    if script.endswith(".py"):
+        return [sys.executable, script]
+    return [script]
+
+
+def desktop_quote(arg: str) -> str:
+    """Quoting nach der Desktop-Entry-Spezifikation (nur doppelte Anführungszeichen)."""
+    if arg and not re.search(r'[\s"\'\\`$<>~|&;*?#()]', arg):
+        return arg
+    quoted = re.sub(r'(["`$\\])', r"\\\1", arg)
+    return '"' + quoted.replace("\\", "\\\\") + '"'   # zweite Stufe: Escapes in Strings
+
+
+def integration_files(data_home: str) -> dict[str, str]:
+    return {"nemo": os.path.join(data_home, "nemo", "actions", "zipnav.nemo_action"),
+            "desktop": os.path.join(data_home, "applications", "zipnav.desktop")}
+
+
+def default_data_home() -> str:
+    return os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+
+
+def install_integration(terminal: list[str], command: list[str], data_home: str) -> list[str]:
+    """Schreibt Nemo-Aktion und .desktop-Datei. Liefert Meldungen für die Ausgabe."""
+    files = integration_files(data_home)
+    full = terminal + command
+    contents = {
+        "nemo": "\n".join([
+            INTEGRATION_MARK, "[Nemo Action]", "Active=true", "Name=Mit zipnav öffnen",
+            "Comment=%f in zipnav öffnen",
+            "Exec=" + " ".join(shlex.quote(a) for a in full) + " %F",
+            "Icon-Name=package-x-generic", "Selection=s", "Extensions=" + NEMO_EXTENSIONS,
+            "Quote=double", ""]),
+        "desktop": "\n".join([
+            INTEGRATION_MARK, "[Desktop Entry]", "Type=Application", "Name=zipnav",
+            "Comment=ZIP-Archive durchsuchen und Textdateien darin bearbeiten",
+            "Exec=" + " ".join(desktop_quote(a) for a in full) + " %f",
+            "Icon=package-x-generic", "Terminal=false", "Categories=Utility;",
+            "MimeType=" + MIME_TYPES, ""]),
+    }
+    messages = []
+    for kind, path in files.items():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                if INTEGRATION_MARK not in f.read():
+                    os.replace(path, path + ".bak")
+                    messages.append(f"Vorhandene fremde Datei gesichert: {path}.bak")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(contents[kind])
+        messages.append(f"Geschrieben: {path}")
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", os.path.dirname(files["desktop"])],
+                       capture_output=True)
+    return messages
+
+
+def uninstall_integration(data_home: str) -> list[str]:
+    messages = []
+    for path in integration_files(data_home).values():
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as f:
+            ours = INTEGRATION_MARK in f.read()
+        if ours:
+            os.remove(path)
+            messages.append(f"Entfernt: {path}")
+        else:
+            messages.append(f"Nicht von zipnav angelegt, bleibt: {path}")
+    return messages or ["Nichts zu entfernen."]
+
+
 def run_check(path: str) -> int:
     """zipnav --test: prüft ohne Oberfläche. 0 = in Ordnung (Warnungen erlaubt), 1 = Fehler."""
     try:
@@ -3615,7 +3713,7 @@ def run_check(path: str) -> int:
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="zipnav", description="ZIP-Archive in einer TUI durchsuchen "
                                  "und Textdateien darin bearbeiten.")
-    ap.add_argument("archive", help="ZIP-Datei (auch .jar, .war, .docx, …); existiert sie nicht, "
+    ap.add_argument("archive", nargs="?", help="ZIP-Datei (auch .jar, .war, .docx, …); existiert sie nicht, "
                     "wird sie beim Speichern angelegt. Auch als ARCHIV/PFAD möglich")
     ap.add_argument("pfad", nargs="?", help="Datei oder Ordner im Archiv, der gleich geöffnet "
                     "wird, auch in verschachtelten Archiven (z. B. lib/x.jar/META-INF/MANIFEST.MF); "
@@ -3627,7 +3725,31 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("-t", "--test", action="store_true",
                     help="nur prüfen, ohne Oberfläche (Rückgabewert 0 = in Ordnung, "
                     "1 = Fehler gefunden, 2 = nicht lesbar)")
+    group = ap.add_argument_group("Einrichtung für den Dateimanager (Nemo, „Öffnen mit“)")
+    group.add_argument("--install-nemo-action", action="store_true",
+                       help="Kontextmenü-Eintrag „Mit zipnav öffnen“ für Nemo und eine "
+                       ".desktop-Datei für „Öffnen mit“ anlegen")
+    group.add_argument("--uninstall-nemo-action", action="store_true",
+                       help="beides wieder entfernen")
+    group.add_argument("--terminal", metavar="BEFEHL",
+                       help="Terminal für die Einrichtung, z. B. „kitty“ oder "
+                       "„xfce4-terminal -x“ (sonst automatisch gesucht)")
     args = ap.parse_args(argv)
+    if args.install_nemo_action or args.uninstall_nemo_action:
+        if args.uninstall_nemo_action:
+            print("\n".join(uninstall_integration(default_data_home())))
+            sys.exit(0)
+        terminal = find_terminal(args.terminal)
+        if terminal is None:
+            print("zipnav: kein Terminal gefunden – bitte mit --terminal angeben, "
+                  "z. B. --terminal 'xterm -e'", file=sys.stderr)
+            sys.exit(1)
+        print("\n".join(install_integration(terminal, zipnav_command(), default_data_home())))
+        print(f"Terminal: {' '.join(terminal)}\nNemo erkennt den Eintrag meist sofort, "
+              "sonst einmal „nemo -q“ ausführen.")
+        sys.exit(0)
+    if not args.archive:
+        ap.error("ARCHIV fehlt")
     if args.test:
         sys.exit(run_check(args.archive))
     archive, start = args.archive, args.pfad

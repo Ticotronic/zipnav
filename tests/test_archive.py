@@ -445,3 +445,57 @@ def test_cli_test_exit_codes(damaged_zip, sample_zip, tmp_path):
     assert good.returncode == 0 and "8 Dateien geprüft, 0 Fehler, 0 Warnungen" in good.stdout
     (tmp_path / "kein.zip").write_text("kein zip")
     assert run(tmp_path / "kein.zip").returncode == 2
+
+
+def run_main(args):
+    with pytest.raises(SystemExit) as ex:
+        zipnav.main(args)
+    return ex.value.code
+
+
+def test_install_and_uninstall_nemo_action(tmp_path, monkeypatch, capsys):
+    data = tmp_path / "share"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "gnome-terminal"
+    fake.write_text("#!/bin/sh\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.setattr(sys, "argv", ["/home/u/.local/bin/zipnav"])
+    # eine fremde Datei gleichen Namens wird gesichert, nicht überschrieben
+    (data / "applications").mkdir(parents=True)
+    (data / "applications" / "zipnav.desktop").write_text("[Desktop Entry]\nName=alt\n")
+
+    assert run_main(["--install-nemo-action"]) == 0
+    action = (data / "nemo" / "actions" / "zipnav.nemo_action").read_text()
+    assert f"Exec={fake} -- /home/u/.local/bin/zipnav %F" in action
+    assert "Name=Mit zipnav öffnen" in action and "Quote=double" in action
+    desktop = (data / "applications" / "zipnav.desktop").read_text()
+    assert f"Exec={fake} -- /home/u/.local/bin/zipnav %f" in desktop
+    assert "MimeType=application/zip;application/java-archive;" in desktop
+    assert (data / "applications" / "zipnav.desktop.bak").read_text().endswith("Name=alt\n")
+    assert "gesichert" in capsys.readouterr().out
+
+    assert run_main(["--install-nemo-action"]) == 0           # zweimal: kein neues .bak
+    assert "gesichert" not in capsys.readouterr().out
+
+    monkeypatch.setattr(sys, "argv", ["/opt/mein ordner/zipnav.py"])
+    assert run_main(["--install-nemo-action", "--terminal", "xfce4-terminal -x"]) == 0
+    action = (data / "nemo" / "actions" / "zipnav.nemo_action").read_text()
+    assert f"Exec=xfce4-terminal -x {sys.executable} '/opt/mein ordner/zipnav.py' %F" in action
+    desktop = (data / "applications" / "zipnav.desktop").read_text()
+    assert '"/opt/mein ordner/zipnav.py" %f' in desktop
+
+    assert run_main(["--uninstall-nemo-action"]) == 0
+    assert not (data / "nemo" / "actions" / "zipnav.nemo_action").exists()
+    assert not (data / "applications" / "zipnav.desktop").exists()
+    assert (data / "applications" / "zipnav.desktop.bak").exists()   # fremde Datei bleibt
+
+
+def test_install_without_terminal(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path / "leer"))
+    assert run_main(["--install-nemo-action"]) == 1
+    assert "kein Terminal gefunden" in capsys.readouterr().err
+    assert run_main([]) == 2                                  # ohne ARCHIV: Fehlermeldung
