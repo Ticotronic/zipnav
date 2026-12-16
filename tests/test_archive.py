@@ -366,3 +366,33 @@ def test_sort_files_and_packed(tmp_path):
     assert zipnav.packed_text(arch.entries["A.bin"]) == "512 B"
     assert zipnav.packed_text(arch.entries["b.txt"]) == "11 B −99 %"
     assert zipnav.packed_text(arch.entries["neu.txt"]) == "–"
+
+
+def test_archive_stats_and_java_versions(sample_zip):
+    from java_classes import CLASSES
+    arch = Archive.open_path(str(sample_zip))
+    st = zipnav.archive_stats(arch)
+    assert (st["files"], st["dirs"], st["nested"], st["encrypted"]) == (6, 5, 1, 0)
+    assert st["methods"] == {"Deflate": 5, "gespeichert": 1}
+    assert st["oldest"] == (2020, 1, 1, 0, 0, 0)
+    arch.add_file("x/Demo.class", CLASSES["com/example/Demo.class"])
+    st = zipnav.archive_stats(arch)
+    assert st["classes"] == ["x/Demo.class"] and st["unknown"] == 1
+    assert zipnav.java_versions(arch, st["classes"]) == {61: 1}
+
+
+def test_comment_tracking_and_save(sample_zip):
+    arch = Archive.open_path(str(sample_zip))
+    assert arch.comment_text() == "Archivkommentar"
+    arch.set_comment("Build 42 – grün ✓")
+    assert arch.dirty
+    [change] = zipnav.collect_changes(arch)
+    assert change.kind == "kommentar"
+    detail = str(zipnav.change_details(change))
+    assert "-Archivkommentar" in detail and "+Build 42 – grün ✓" in detail
+    arch.save(str(sample_zip))
+    assert not arch.dirty and zipnav.collect_changes(arch) == []
+    with zipfile.ZipFile(sample_zip) as z:
+        assert z.comment.decode("utf-8") == "Build 42 – grün ✓"
+    with pytest.raises(ArchiveError):
+        arch.set_comment("x" * 70000)

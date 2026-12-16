@@ -9,6 +9,8 @@ Archiven, etwa einem `.jar` in einem `.zip`.
 - **Eingebauter Editor** mit Syntax-Highlighting. Zeichenkodierung (UTF-8, UTF-16 mit BOM,
   cp1252/Latin-1) und Zeilenenden (CRLF/LF) jeder Datei bleiben erhalten.
 - **Suchen und Ersetzen im Editor** (Strg+F / Strg+H), einzeln oder alles auf einmal.
+- **Archiv-Info** (`a`): Dateien, Ordner, Größen, Ersparnis, Kompressionsarten, Zeitraum und bei
+  Java die Klassen nach Java-Version. Der Archivkommentar lässt sich dort bearbeiten.
 - **Sortierung umschaltbar** nach Name, Größe, Ersparnis durch Kompression oder Datum, mit einer
   Spalte für die gepackte Größe.
 - **Inhaltssuche** über das ganze Archiv, auch in verschachtelten Archiven, wahlweise mit
@@ -100,6 +102,7 @@ zipnav app.war WEB-INF/lib/core.jar --diff core-neu.jar
 | x | markierte Datei oder Ordner auf die Platte exportieren |
 | e | im externen Editor (`$VISUAL`/`$EDITOR`) öffnen |
 | Enter auf `.class` | Bytecode mit `javap -c -p` anzeigen; nochmal Enter zurück zur Übersicht |
+| a | Archiv-Info: Zahlen zum geöffneten Archiv; dort bearbeitet k den Archivkommentar (Strg+S übernimmt) |
 | o / O | Sortierung wechseln (Name, Größe, Ersparnis, Datum) / umkehren; auch per Klick auf den Spaltenkopf |
 | / | Liste filtern |
 | s, Strg+F | im ganzen Archiv suchen (Dateinamen und Inhalte) |

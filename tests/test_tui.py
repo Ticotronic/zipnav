@@ -507,3 +507,36 @@ def test_sort_keys_and_header_click(sample_zip):
             assert app.sort_mode == "date" and "Geändert ▼" in labels()
             assert "Gepackt" in labels()
     run(scenario())
+
+
+def test_archive_info_and_comment_edit(sample_zip):
+    async def scenario():
+        app = ZipNavApp(str(sample_zip))
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            info = str(app.screen.query_one("#infobody").render())
+            assert "Dateien               6" in info and "Archivkommentar" in info
+            assert "Kompression           Deflate 5×, gespeichert 1×" in info
+            await pilot.press("k")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "CommentScreen"
+            app.screen.query_one("TextArea").load_text("Neuer Kommentar")
+            await pilot.press("ctrl+s")                        # übernimmt, speichert nicht
+            await pilot.pause()
+            assert type(app.screen).__name__ == "InfoScreen"
+            assert "Neuer Kommentar" in str(app.screen.query_one("#infobody").render())
+            assert "(geändert)" in str(app.screen.query_one("#infobody").render())
+            await pilot.press("escape", "c")
+            await pilot.pause()
+            assert [c.kind for c in app.screen.changes] == ["kommentar"]
+            await pilot.press("escape", "u")                   # rückgängig
+            await pilot.pause()
+            assert app.root.comment == b"Archivkommentar" and not app.root.dirty
+            await pilot.press("ctrl+y", "ctrl+s", "s")
+            await wait_saved(pilot, app)
+    run(scenario())
+    with zipfile.ZipFile(sample_zip) as z:
+        assert z.comment == b"Neuer Kommentar"

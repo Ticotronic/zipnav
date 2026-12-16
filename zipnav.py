@@ -35,6 +35,7 @@ import time
 import urllib.parse
 import zipfile
 import zlib
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
 
@@ -153,9 +154,10 @@ class Archive:
         self.structure_dirty = False
         self.read_only_reason: str | None = None
         self.base_names: set[str] = set()      # Einträge beim Öffnen/letzten Speichern
+        self.base_comment = b""
         if zf is None:
             return
-        self.comment = zf.comment
+        self.comment = self.base_comment = zf.comment
         infos = zf.infolist()
         names = [i.filename for i in infos]
         if len(set(names)) != len(names):
@@ -187,13 +189,14 @@ class Archive:
 
     @property
     def dirty(self) -> bool:
-        return self.structure_dirty or any(
+        return self.structure_dirty or self.comment != self.base_comment or any(
             e.dirty or (e.child is not None and e.child.dirty) for e in self.entries.values())
 
     def mark_clean(self) -> None:
         """Der aktuelle Stand wird zum neuen Ausgangsstand (nach dem Speichern)."""
         self.structure_dirty = False
         self.base_names = set(self.entries)
+        self.base_comment = self.comment
         for name, e in self.entries.items():
             e.dirty = False
             e.base_name = name
@@ -271,6 +274,20 @@ class Archive:
         e = self.entries[name]
         e.data, e.child, e.dirty = data, None, True
         touch(e.info)
+
+    def comment_text(self, data: bytes | None = None) -> str:
+        data = self.comment if data is None else data
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode("cp437")          # Vorgabe des ZIP-Formats ohne UTF-8
+
+    def set_comment(self, text: str) -> None:
+        self._check_writable()
+        data = text.encode("utf-8")
+        if len(data) > 65535:
+            raise ArchiveError("Der Kommentar ist zu lang (höchstens 65535 Bytes)")
+        self.comment = data
 
     def set_compression(self, names: list[str], method: int) -> int:
         """Stellt die Kompression von Dateien (Ordner: alles darin) um. Liefert die Anzahl."""
@@ -982,6 +999,50 @@ def sort_files(files: list[tuple[str, Entry]], mode: str, desc: bool) -> list[tu
     return sorted(known, key=lambda f: value(f[1]), reverse=desc) + unknown
 
 
+def archive_stats(arch: Archive) -> dict:
+    """Zahlen für die Archiv-Info (ohne Inhalte zu lesen)."""
+    files = [(n, e) for n, e in arch.entries.items() if not e.is_dir]
+    dirs = {n for n, e in arch.entries.items() if e.is_dir}
+    for n, _e in files:                       # Ordner, die nur in Pfaden stecken
+        parts = n.split("/")[:-1]
+        dirs.update("/".join(parts[:i]) + "/" for i in range(1, len(parts) + 1))
+    packed = [packed_size(e) for _n, e in files]
+    known = [(e.size, p) for (_n, e), p in zip(files, packed) if p is not None]
+    dates = sorted(tuple(e.info.date_time) for _n, e in files)
+    return {
+        "files": len(files),
+        "dirs": len(dirs),
+        "size": sum(e.size for _n, e in files),
+        "packed": sum(p for _s, p in known),
+        "packed_of": sum(s for s, _p in known),
+        "unknown": len(files) - len(known),
+        "methods": Counter(COMPRESSION_NAMES.get(e.info.compress_type, str(e.info.compress_type))
+                           for _n, e in files),
+        "oldest": dates[0] if dates else None,
+        "newest": dates[-1] if dates else None,
+        "nested": sum(1 for n, e in files if e.child is not None
+                      or os.path.splitext(n)[1].lower() in ARCHIVE_EXTS),
+        "classes": [n for n, _e in files if n.lower().endswith(".class")],
+        "encrypted": sum(1 for _n, e in files if e.src is not None and e.src.flag_bits & 0x1),
+    }
+
+
+def java_versions(arch: Archive, names: list[str],
+                  cancelled: Callable[[], bool] = lambda: False) -> Counter:
+    """Zählt die Java-Versionen von Klassendateien (liest nur die ersten 8 Bytes)."""
+    versions: Counter = Counter()
+    for n in names:
+        if cancelled():
+            break
+        try:
+            head = arch.head(n, 8)
+        except Exception:
+            continue
+        if looks_like_class(n, head):
+            versions[int.from_bytes(head[6:8], "big")] += 1
+    return versions
+
+
 def plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
@@ -1038,13 +1099,16 @@ def collect_changes(arch: Archive, chain: tuple[str, ...] = ()) -> list[Change]:
             out.append(Change("geändert", path, arch, e, modified=modified, note=note))
     for gone in arch.base_names - present:
         out.append(Change("gelöscht", chain + (gone,), arch))
+    if arch.comment != arch.base_comment:
+        out.append(Change("kommentar", chain + ("(Archivkommentar)",), arch))
     out.sort(key=lambda c: [p.lower() for p in c.chain])
     return out
 
 
 CHANGE_STYLE = {"neu": ("+", "bold green"), "gelöscht": ("−", "bold red"),
                 "entfernt": ("−", "bold red"),
-                "geändert": ("~", "bold yellow"), "umbenannt": ("→", "bold cyan")}
+                "geändert": ("~", "bold yellow"), "umbenannt": ("→", "bold cyan"),
+                "kommentar": ("~", "bold yellow")}
 
 
 def render_change(c: Change) -> Text:
@@ -1068,6 +1132,20 @@ def change_details(c: Change, max_lines: int = 3000) -> Text:
     name = c.chain[-1]
     if c.kind == "gelöscht":
         return Text(f"„{name}“ wird aus dem Archiv entfernt.")
+    if c.kind == "kommentar":
+        old, new = c.archive.base_comment, c.archive.comment
+        t.append("Archivkommentar geändert\n\n")
+        if not old:
+            t.append("Neu:\n", style="dim")
+            t.append(c.archive.comment_text(new), style="green")
+        elif not new:
+            t.append("Entfernt:\n", style="dim")
+            t.append(c.archive.comment_text(old), style="red")
+        else:
+            t.append_text(content_diff(c.archive.comment_text(old).encode(),
+                                       c.archive.comment_text(new).encode(),
+                                       "", "vorher", "nachher"))
+        return t
     e = c.entry
     if e.is_dir:
         return Text("Neuer Ordner." if c.kind == "neu" else f"Ordner umbenannt: {c.old_name} → {name}")
@@ -1501,6 +1579,156 @@ class PathScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class CommentScreen(ModalScreen[str | None]):
+    """Archivkommentar bearbeiten; Strg+S übernimmt, Esc bricht ab."""
+    BINDINGS = [Binding("escape", "cancel", "Abbrechen")]
+
+    def __init__(self, label: str, text: str):
+        super().__init__()
+        self._label, self._text = label, text
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog comment"):
+            yield Label(Text(f"Kommentar von {self._label}", style="bold"))
+            yield Label(Text("Wird als UTF-8 gespeichert. Strg+S übernimmt, Esc bricht ab.",
+                             style="dim"))
+            yield TextArea(self._text, id="commenttext", soft_wrap=True)
+            with Horizontal(classes="buttons"):
+                yield Button(Text("Übernehmen [Strg+S]"), id="apply", variant="primary")
+                yield Button(Text("Abbrechen [Esc]"), id="cancel")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one(TextArea).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "apply":
+            self.action_apply()
+        else:
+            self.dismiss(None)
+
+    def action_apply(self) -> None:
+        self.dismiss(self.query_one(TextArea).text)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class InfoScreen(ModalScreen[None]):
+    """Zahlen zum geöffneten Archiv; k bearbeitet den Kommentar."""
+    BINDINGS = [Binding("escape", "close", "Schließen"),
+                Binding("k", "comment", "Kommentar bearbeiten")]
+
+    def __init__(self, arch: Archive, label: str, disk_size: int | None):
+        super().__init__()
+        self.arch, self.label, self.disk_size = arch, label, disk_size
+        self.versions: Counter | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog info"):
+            yield Label(Text(f"Archiv-Info: {self.label}", style="bold"))
+            with VerticalScroll(id="infobox"):
+                yield Static(id="infobody")
+            with Horizontal(classes="buttons"):
+                yield Button(Text("Kommentar bearbeiten [k]"), id="comment",
+                             disabled=self.arch.read_only)
+                yield Button(Text("Schließen [Esc]"), id="close", variant="primary")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#close", Button).focus()
+        self.render_info()
+        classes = archive_stats(self.arch)["classes"]
+        if classes:
+            self.run_worker(lambda: self._scan(classes), thread=True, group="info")
+
+    def _scan(self, classes: list[str]) -> None:
+        worker = get_current_worker()
+        versions = java_versions(self.arch, classes, lambda: worker.is_cancelled)
+        if not worker.is_cancelled:
+            self.app.call_from_thread(self._scanned, versions)
+
+    def _scanned(self, versions: Counter) -> None:
+        self.versions = versions
+        self.render_info()
+
+    def render_info(self) -> None:
+        st = archive_stats(self.arch)
+        t = Text()
+
+        def row(label: str, value: str, style: str = "") -> None:
+            t.append(f"{label:<22}", style="dim")
+            t.append(value + "\n", style=style)
+
+        row("Dateien", str(st["files"]))
+        row("Ordner", str(st["dirs"]))
+        row("Größe entpackt", human_size(st["size"]))
+        if st["packed_of"]:
+            rate = 1 - st["packed"] / st["packed_of"]
+            packed = f"{human_size(st['packed'])} (Ersparnis {round(rate * 100)} %)"
+            if st["unknown"]:
+                packed += f", ohne {plural(st['unknown'], 'geänderte Datei', 'geänderte Dateien')}"
+            row("Größe gepackt", packed)
+        if self.disk_size is not None:
+            row("Auf der Platte", human_size(self.disk_size))
+        if st["methods"]:
+            row("Kompression", ", ".join(f"{m} {n}×" for m, n in st["methods"].most_common()))
+        if st["oldest"]:
+            row("Zeitraum", f"{fmt_dt(st['oldest'])} bis {fmt_dt(st['newest'])}")
+        if st["nested"]:
+            row("Verschachtelte Archive", str(st["nested"]))
+        if st["classes"]:
+            if self.versions is None:
+                found = "wird ermittelt …"
+            else:
+                found = ", ".join(f"{java_version(major, 0)}: {n}"
+                                  for major, n in sorted(self.versions.items(), reverse=True))
+            row("Java-Klassen", f"{len(st['classes'])} ({found})")
+        if st["encrypted"]:
+            row("Verschlüsselt", plural(st["encrypted"], "Eintrag", "Einträge"), "bold red")
+        if self.arch.read_only:
+            row("Nur lesen", self.arch.read_only_reason, "bold red")
+        if self.arch.dirty:
+            row("Ungespeichert", "ja, die Zahlen zeigen den aktuellen Stand", "bold yellow")
+        t.append("\nKommentar", style="bold")
+        if self.arch.comment != self.arch.base_comment:
+            t.append(" (geändert)", style="bold yellow")
+        t.append("\n")
+        comment = self.arch.comment_text()
+        t.append(comment if comment else "(kein Kommentar)", style="" if comment else "dim")
+        self.query_one("#infobody", Static).update(t)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "comment":
+            self.action_comment()
+        else:
+            self.action_close()
+
+    def action_comment(self) -> None:
+        if self.arch.read_only:
+            self.notify(f"Schreibgeschützt: Archiv {self.arch.read_only_reason}.",
+                        severity="error")
+            return
+        self.app.push_screen(CommentScreen(self.label, self.arch.comment_text()),
+                             self._comment_done)
+
+    def _comment_done(self, text: str | None) -> None:
+        if text is None or text == self.arch.comment_text():
+            return
+        try:
+            self.app.change_comment(self.arch, text)
+        except ArchiveError as ex:
+            self.notify(str(ex), severity="error")
+            return
+        self.render_info()
+
+    def action_close(self) -> None:
+        self.workers.cancel_group(self, "info")
+        self.dismiss(None)
+
+
 class SaveScreen(ModalScreen[None]):
     """Fortschritt beim Speichern; Esc bricht ab, ohne die Datei anzutasten."""
     BINDINGS = [Binding("escape", "cancel", "Abbrechen")]
@@ -1818,6 +2046,7 @@ class FileList(DataTable):
         Binding("v", "app.compare", "Vergleichen"),
         Binding("m", "app.compression", "Kompression"),
         Binding("o", "app.sort_next", "Sortierung"),
+        Binding("a", "app.archive_info", "Archiv-Info"),
         Binding("O", "app.sort_reverse", "Umkehren", show=False),
         Binding("i", "app.import", "Import"),
         Binding("x", "app.export", "Export"),
@@ -1891,11 +2120,12 @@ class UndoStep:
     structure_dirty: bool
     label: str
     where: tuple[tuple[str, ...], str]
+    comment: bytes = b""
 
 
 def snapshot(arch: Archive, label: str, where) -> UndoStep:
     entries = {n: dataclasses.replace(e, info=copy.copy(e.info)) for n, e in arch.entries.items()}
-    return UndoStep(arch, entries, arch.structure_dirty, label, where)
+    return UndoStep(arch, entries, arch.structure_dirty, label, where, arch.comment)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1937,6 +2167,11 @@ class ZipNavApp(App):
     #searchstatus { height: 1; margin: 1 0 0 1; }
     #results { height: 1fr; }
     .review { width: 95%; height: 90%; }
+    InfoScreen, CommentScreen { align: center middle; }
+    .info { width: 90; max-width: 95%; height: auto; max-height: 90%; }
+    #infobox { height: auto; max-height: 30; margin-top: 1; }
+    .comment { width: 90; max-width: 95%; height: 24; }
+    #commenttext { height: 1fr; margin-top: 1; }
     #reviewbody { height: 1fr; margin-top: 1; }
     #changes { width: 2fr; }
     #cmpbody { height: 1fr; margin-top: 1; }
@@ -2393,6 +2628,29 @@ class ZipNavApp(App):
 
         self.push_screen(SearchScreen(self.root, query, case, regex), done)
 
+    # --- Archiv-Info -------------------------------------------------------------------
+    def action_archive_info(self) -> None:
+        self.commit_editor()
+        level_chain = tuple(lvl.entry for lvl in self.levels[1:])
+        label = " › ".join((self.root.label,) + level_chain)
+        if len(self.levels) == 1:
+            disk = os.path.getsize(self.path) if os.path.exists(self.path) else None
+        else:
+            parent = self.levels[-2].archive
+            disk = packed_size(parent.entries[self.levels[-1].entry])
+        self.push_screen(InfoScreen(self.arch, label, disk))
+
+    def change_comment(self, arch: Archive, text: str) -> None:
+        where = self.location() if arch is self.arch else ((), "")
+        self.record("Archivkommentar", arch, where)
+        try:
+            arch.set_comment(text)
+        except ArchiveError:
+            self.drop_failed_record()
+            raise
+        self.refresh_list()
+        self.update_status()
+
     # --- Sortierung --------------------------------------------------------------------
     def set_sort(self, mode: str, desc: bool | None = None) -> None:
         self.sort_mode = mode
@@ -2551,6 +2809,7 @@ class ZipNavApp(App):
         target.append(snapshot(step.archive, step.label, step.where))
         step.archive.entries = step.entries
         step.archive.structure_dirty = step.structure_dirty
+        step.archive.comment = step.comment
         self.cur, self.shown = None, None
         chain, prefix = step.where
         if not self.open_location(chain + (prefix,)):
@@ -3046,6 +3305,9 @@ class ZipNavApp(App):
         """Strg+S: zeigt die Änderungen; ein zweites Strg+S (oder s) speichert."""
         if isinstance(self.screen, ReviewScreen):
             self.screen.action_save()
+            return
+        if isinstance(self.screen, CommentScreen):
+            self.screen.action_apply()
             return
         if len(self.screen_stack) > 1:          # in anderen Dialogen ignorieren
             return
