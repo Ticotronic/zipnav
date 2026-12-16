@@ -1,5 +1,6 @@
 """Tests für das Archiv-Modell und die Hilfsfunktionen (ohne Oberfläche)."""
 import io
+import sys
 import os
 import shutil
 import subprocess
@@ -396,3 +397,51 @@ def test_comment_tracking_and_save(sample_zip):
         assert z.comment.decode("utf-8") == "Build 42 – grün ✓"
     with pytest.raises(ArchiveError):
         arch.set_comment("x" * 70000)
+
+
+def test_check_archive_finds_problems(damaged_zip, sample_zip):
+    arch = Archive.open_path(str(damaged_zip))
+    steps = []
+    checked, problems = zipnav.check_archive(arch, progress=lambda *a: steps.append(a))
+    found = {(p.chain, p.severity) for p in problems}
+    assert found == {
+        (("daten.bin",), "Fehler"),
+        (("lib/inner.jar", "kaputt.txt"), "Fehler"),
+        (("../ausbruch.txt",), "Warnung"),
+        (("doppelt.txt",), "Warnung"),
+    }
+    assert any("CRC" in p.message for p in problems if p.chain == ("daten.bin",))
+    assert steps[-1][1] == steps[-1][2]                      # Fortschritt bis zum Ende
+    assert checked == 5                                      # README, inner.jar, ok.txt, …
+    checked, problems = zipnav.check_archive(Archive.open_path(str(sample_zip)))
+    assert problems == [] and checked == 8
+
+
+def test_unsafe_path():
+    for bad in ["../x", "a/../../x", "/etc/passwd", "C:\\x", "\\\\server\\x", "a\\..\\b"]:
+        assert zipnav.unsafe_path(bad), bad
+    for good in ["a/b.txt", "..hidden", "a..b/c"]:
+        assert not zipnav.unsafe_path(good), good
+
+
+@pytest.mark.skipif(not shutil.which("zip"), reason="zip-Programm fehlt")
+def test_check_encrypted_is_warning(tmp_path):
+    (tmp_path / "geheim.txt").write_text("x")
+    subprocess.run(["zip", "-q", "-P", "pw", "enc.zip", "geheim.txt"], cwd=tmp_path, check=True)
+    _n, problems = zipnav.check_archive(Archive.open_path(str(tmp_path / "enc.zip")))
+    assert [(p.severity, p.message) for p in problems] == \
+        [("Warnung", "verschlüsselt, nicht geprüft")]
+
+
+def test_cli_test_exit_codes(damaged_zip, sample_zip, tmp_path):
+    script = os.path.join(os.path.dirname(__file__), "..", "zipnav.py")
+    run = lambda p: subprocess.run([sys.executable, script, "--test", str(p)],  # noqa: E731
+                                   capture_output=True, text=True)
+    bad = run(damaged_zip)
+    assert bad.returncode == 1
+    assert "FEHLER   lib/inner.jar › kaputt.txt" in bad.stdout
+    assert "2 Fehler, 2 Warnungen" in bad.stdout
+    good = run(sample_zip)
+    assert good.returncode == 0 and "8 Dateien geprüft, 0 Fehler, 0 Warnungen" in good.stdout
+    (tmp_path / "kein.zip").write_text("kein zip")
+    assert run(tmp_path / "kein.zip").returncode == 2

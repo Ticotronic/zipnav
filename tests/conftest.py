@@ -64,3 +64,37 @@ def two_versions(tmp_path):
                                        (2022, 6, 1, 0, 0, 0)))
         z.writestr("bild.bin", bytes(99) + b"x")
     return v1, v2
+
+
+def corrupt_entry(data: bytes, name: str) -> bytes:
+    """Kippt ein Byte im Inhalt eines (gespeicherten) Eintrags, so dass die CRC nicht passt."""
+    import struct
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        info = z.getinfo(name)
+    raw = bytearray(data)
+    off = info.header_offset
+    name_len, extra_len = struct.unpack("<HH", raw[off + 26:off + 30])
+    raw[off + 30 + name_len + extra_len] ^= 0xFF
+    return bytes(raw)
+
+
+@pytest.fixture
+def damaged_zip(tmp_path):
+    import warnings
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("ok.txt", "gut")
+        z.writestr("kaputt.txt", "dieser Inhalt wird beschädigt")
+    inner_bad = corrupt_entry(inner.getvalue(), "kaputt.txt")
+    outer = io.BytesIO()
+    with zipfile.ZipFile(outer, "w", zipfile.ZIP_STORED) as z, warnings.catch_warnings():
+        warnings.simplefilter("ignore")                          # doppelter Name ist Absicht
+        z.writestr("README.md", "alles gut")
+        z.writestr("daten.bin", bytes(range(200)))
+        z.writestr("lib/inner.jar", inner_bad)
+        z.writestr("../ausbruch.txt", "böse")
+        z.writestr("doppelt.txt", "eins")
+        z.writestr("doppelt.txt", "zwei")
+    path = tmp_path / "beschaedigt.zip"
+    path.write_bytes(corrupt_entry(outer.getvalue(), "daten.bin"))
+    return path

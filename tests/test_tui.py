@@ -540,3 +540,24 @@ def test_archive_info_and_comment_edit(sample_zip):
     run(scenario())
     with zipfile.ZipFile(sample_zip) as z:
         assert z.comment == b"Neuer Kommentar"
+
+
+def test_check_screen_lists_problems_and_jumps(damaged_zip):
+    async def scenario():
+        app = ZipNavApp(str(damaged_zip))
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("t")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            screen = app.screen
+            assert type(screen).__name__ == "CheckScreen" and not screen.running
+            status = str(screen.query_one("#checkstatus").render())
+            assert "2 Fehler" in status and "2 Warnungen" in status
+            idx = next(i for i, p in enumerate(screen.problems) if len(p.chain) == 2)
+            screen.query_one("#problems").highlighted = idx
+            await pilot.press("enter")
+            await pilot.pause()
+            assert [lvl.entry for lvl in app.levels] == [None, "lib/inner.jar"]
+            assert app.current_key() == "kaputt.txt"
+    run(scenario())

@@ -1043,6 +1043,96 @@ def java_versions(arch: Archive, names: list[str],
     return versions
 
 
+@dataclass
+class Problem:
+    chain: tuple[str, ...]      # Pfad durch verschachtelte Archive bis zum Eintrag
+    severity: str               # „Fehler“ oder „Warnung“
+    message: str
+
+
+def unsafe_path(name: str) -> bool:
+    """Pfade, die beim Entpacken aus dem Zielordner führen könnten."""
+    parts = name.replace("\\", "/").split("/")
+    return name.startswith(("/", "\\")) or ".." in parts or bool(re.match(r"^[A-Za-z]:", name))
+
+
+def check_archive(arch: Archive, chain: tuple[str, ...] = (), progress: Progress | None = None,
+                  cancelled: Callable[[], bool] = lambda: False) -> tuple[int, list[Problem]]:
+    """Prüft die CRCs aller Einträge so, wie sie in der Datei stehen, auch verschachtelt.
+
+    Im Speicher geänderte Einträge werden übersprungen (sie haben noch keine Datei).
+    Liefert (Anzahl geprüfter Dateien, Probleme).
+    """
+    problems: list[Problem] = []
+    checked = 0
+    if arch.zf is not None:
+        counts = Counter(i.filename for i in arch.zf.infolist())
+        for name, n in counts.items():
+            if n > 1:
+                problems.append(Problem(chain + (name,), "Warnung", f"{n}× im Archiv vorhanden"))
+    items = list(arch.entries.items())
+    for done, (name, e) in enumerate(items):
+        if cancelled():
+            break
+        path = chain + (name,)
+        if progress and not chain:
+            progress("Prüfe", done, len(items), name)
+        if unsafe_path(name):
+            problems.append(Problem(path, "Warnung", "unsicherer Pfad (führt beim Entpacken "
+                                                      "aus dem Zielordner)"))
+        if e.is_dir:
+            continue
+        if e.child is not None:                       # schon geöffnet: dessen Stand prüfen
+            n, sub = check_archive(e.child, path, None, cancelled)
+            checked += n
+            problems.extend(sub)
+            if e.child.dirty or e.data is not None or e.src is None:
+                continue
+        if e.data is not None or e.src is None:
+            continue
+        if e.src.flag_bits & 0x1:
+            problems.append(Problem(path, "Warnung", "verschlüsselt, nicht geprüft"))
+            continue
+        if e.src.compress_type not in SUPPORTED_COMPRESSION:
+            problems.append(Problem(path, "Warnung", "Kompression "
+                                    f"{e.src.compress_type} wird nicht unterstützt, nicht geprüft"))
+            continue
+        nested: bytearray | None = None
+        try:
+            with arch.zf.open(e.src) as member:     # zipfile prüft die CRC am Ende
+                first = True
+                while chunk := member.read(1 << 20):
+                    if first:
+                        first = False
+                        if is_zip_magic(chunk[:4]) and e.child is None:
+                            nested = bytearray()
+                    if nested is not None:
+                        nested += chunk
+            checked += 1
+        except Exception as ex:
+            msg = str(ex) or type(ex).__name__
+            if "Bad CRC-32" in msg:
+                msg = "Prüfsumme (CRC-32) stimmt nicht – der Inhalt ist beschädigt"
+            elif isinstance(ex, zlib.error):
+                msg = f"lässt sich nicht entpacken ({msg})"
+            problems.append(Problem(path, "Fehler", msg))
+            continue
+        if nested is not None:
+            try:
+                inner = Archive.from_bytes(bytes(nested), basename(name))
+            except Exception as ex:
+                problems.append(Problem(path, "Fehler", f"sieht aus wie ein Archiv, lässt sich "
+                                                        f"aber nicht öffnen: {ex}"))
+                continue
+            n, sub = check_archive(inner, path, None, cancelled)
+            checked += n
+            problems.extend(sub)
+    if progress and not chain:
+        progress("Prüfe", len(items), len(items), "")
+    problems.sort(key=lambda p: (p.severity != "Fehler", [c.lower() for c in p.chain]))
+    return checked, problems
+
+
 def plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
@@ -1729,6 +1819,97 @@ class InfoScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
+class CheckScreen(ModalScreen[tuple[str, ...] | None]):
+    """Prüft das ganze Archiv im Hintergrund und listet die Probleme."""
+    BINDINGS = [Binding("escape", "close", "Abbrechen / Schließen")]
+
+    def __init__(self, root: Archive, label: str):
+        super().__init__()
+        self.root, self.label = root, label
+        self.problems: list[Problem] = []
+        self.running = True
+        self.cancel_event = threading.Event()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog review"):
+            yield Label(Text(f"Archiv prüfen: {self.label}", style="bold"))
+            yield ProgressBar(total=100, show_eta=False, id="checkprogress")
+            yield Label(Text("Prüfe …", style="dim"), id="checkstatus")
+            yield OptionList(id="problems")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#problems", OptionList).focus()
+        last = [0.0]
+
+        def progress(_phase: str, done: int, total: int, name: str) -> None:
+            now = time.monotonic()
+            if now - last[0] >= 0.05 or done >= total:
+                last[0] = now
+                self.app.call_from_thread(self._progress, done, total, name)
+
+        def work() -> None:
+            checked, problems = check_archive(self.root, progress=progress,
+                                              cancelled=self.cancel_event.is_set)
+            self.app.call_from_thread(self._done, checked, problems)
+
+        self.run_worker(work, thread=True, group="check")
+
+    def _progress(self, done: int, total: int, name: str) -> None:
+        self.query_one(ProgressBar).update(progress=100 * done / total if total else 100)
+        self.query_one("#checkstatus", Label).update(
+            Text(f"Prüfe {min(done + 1, total)}/{total}" + (f": {name}" if name else ""),
+                 style="dim"))
+
+    def _done(self, checked: int, problems: list[Problem]) -> None:
+        self.running = False
+        self.problems = problems
+        self.query_one(ProgressBar).update(progress=100)
+        errors = sum(1 for p in problems if p.severity == "Fehler")
+        warnings = len(problems) - errors
+        head = "Abgebrochen. " if self.cancel_event.is_set() else ""
+        head += f"{plural(checked, 'Datei', 'Dateien')} geprüft"
+        if not problems:
+            text = Text(head + " – alles in Ordnung.", style="bold green")
+        else:
+            text = Text(head + ": ", style="bold")
+            if errors:
+                text.append(plural(errors, "Fehler", "Fehler"), style="bold red")
+                if warnings:
+                    text.append(", ")
+            if warnings:
+                text.append(plural(warnings, "Warnung", "Warnungen"), style="bold yellow")
+            text.append(". Enter springt zum Eintrag.", style="dim")
+        self.query_one("#checkstatus", Label).update(text)
+        options = []
+        for p in problems:
+            t = Text()
+            t.append(f"{p.severity:<8}", style="bold red" if p.severity == "Fehler"
+                     else "bold yellow")
+            for i, part in enumerate(p.chain):
+                if i:
+                    t.append(" › ", style="dim")
+                t.append(part, style="magenta" if i < len(p.chain) - 1 else "")
+            t.append(f"  {p.message}", style="dim")
+            options.append(Option(t))
+        problem_list = self.query_one(OptionList)
+        problem_list.add_options(options)
+        if options:
+            problem_list.highlighted = 0
+
+    @on(OptionList.OptionSelected, "#problems")
+    def _selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.problems[event.option_index].chain)
+
+    def action_close(self) -> None:
+        if self.running:
+            self.cancel_event.set()
+            self.query_one("#checkstatus", Label).update(
+                Text("Wird abgebrochen …", style="bold yellow"))
+            return
+        self.dismiss(None)
+
+
 class SaveScreen(ModalScreen[None]):
     """Fortschritt beim Speichern; Esc bricht ab, ohne die Datei anzutasten."""
     BINDINGS = [Binding("escape", "cancel", "Abbrechen")]
@@ -2047,6 +2228,7 @@ class FileList(DataTable):
         Binding("m", "app.compression", "Kompression"),
         Binding("o", "app.sort_next", "Sortierung"),
         Binding("a", "app.archive_info", "Archiv-Info"),
+        Binding("t", "app.check", "Prüfen"),
         Binding("O", "app.sort_reverse", "Umkehren", show=False),
         Binding("i", "app.import", "Import"),
         Binding("x", "app.export", "Export"),
@@ -2153,6 +2335,9 @@ class ZipNavApp(App):
     #info { padding: 1 2; }
     InputScreen, ChoiceScreen, SaveScreen { align: center middle; }
     #saveprogress { margin: 1 0; }
+    #checkprogress { margin: 1 0 0 0; }
+    #checkprogress Bar { width: 1fr; }
+    #problems { height: 1fr; margin-top: 1; }
     #saveprogress Bar { width: 1fr; }
     .dialog { width: 70; max-width: 95%; height: auto; border: thick $primary;
               background: $surface; padding: 1 2; }
@@ -2650,6 +2835,19 @@ class ZipNavApp(App):
             raise
         self.refresh_list()
         self.update_status()
+
+    # --- Archiv prüfen -----------------------------------------------------------------
+    def action_check(self) -> None:
+        self.commit_editor()
+        if self.root.zf is None:
+            self.notify("Das Archiv gibt es noch nicht auf der Platte.")
+            return
+
+        def done(chain: tuple[str, ...] | None) -> None:
+            if chain:
+                self.open_location(chain)
+
+        self.push_screen(CheckScreen(self.root, self.root.label), done)
 
     # --- Sortierung --------------------------------------------------------------------
     def set_sort(self, mode: str, desc: bool | None = None) -> None:
@@ -3395,7 +3593,26 @@ class ZipNavApp(App):
                                        ("cancel", "Abbrechen", "default", "a")]), done)
 
 
-def main() -> None:
+def run_check(path: str) -> int:
+    """zipnav --test: prüft ohne Oberfläche. 0 = in Ordnung (Warnungen erlaubt), 1 = Fehler."""
+    try:
+        arch = Archive.open_path(path)
+        if arch.zf is None:
+            raise OSError("Datei gibt es nicht")
+    except (zipfile.BadZipFile, OSError) as ex:
+        print(f"zipnav: {path}: {ex}", file=sys.stderr)
+        return 2
+    checked, problems = check_archive(arch)
+    for p in problems:
+        print(f"{p.severity.upper():<8} {' › '.join(p.chain)}: {p.message}")
+    errors = sum(1 for p in problems if p.severity == "Fehler")
+    warnings = len(problems) - errors
+    print(f"{path}: {plural(checked, 'Datei', 'Dateien')} geprüft, "
+          f"{plural(errors, 'Fehler', 'Fehler')}, {plural(warnings, 'Warnung', 'Warnungen')}.")
+    return 1 if errors else 0
+
+
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="zipnav", description="ZIP-Archive in einer TUI durchsuchen "
                                  "und Textdateien darin bearbeiten.")
     ap.add_argument("archive", help="ZIP-Datei (auch .jar, .war, .docx, …); existiert sie nicht, "
@@ -3407,7 +3624,12 @@ def main() -> None:
                     "vergleichen (bei PFAD in einem verschachtelten Archiv: mit diesem)")
     ap.add_argument("-b", "--backup", action="store_true",
                     help="vor dem Speichern eine Sicherung ARCHIV.bak anlegen")
-    args = ap.parse_args()
+    ap.add_argument("-t", "--test", action="store_true",
+                    help="nur prüfen, ohne Oberfläche (Rückgabewert 0 = in Ordnung, "
+                    "1 = Fehler gefunden, 2 = nicht lesbar)")
+    args = ap.parse_args(argv)
+    if args.test:
+        sys.exit(run_check(args.archive))
     archive, start = args.archive, args.pfad
     if start is None:
         archive, start = split_archive_arg(archive)

@@ -9,6 +9,9 @@ Archiven, etwa einem `.jar` in einem `.zip`.
 - **Eingebauter Editor** mit Syntax-Highlighting. Zeichenkodierung (UTF-8, UTF-16 mit BOM,
   cp1252/Latin-1) und Zeilenenden (CRLF/LF) jeder Datei bleiben erhalten.
 - **Suchen und Ersetzen im Editor** (Strg+F / Strg+H), einzeln oder alles auf einmal.
+- **Archiv prüfen** (`t` oder `zipnav --test archiv.zip`): Prüfsummen aller Einträge, auch in
+  verschachtelten Archiven, dazu Warnungen zu doppelten Namen, unsicheren Pfaden und
+  verschlüsselten Einträgen.
 - **Archiv-Info** (`a`): Dateien, Ordner, Größen, Ersparnis, Kompressionsarten, Zeitraum und bei
   Java die Klassen nach Java-Version. Der Archivkommentar lässt sich dort bearbeiten.
 - **Sortierung umschaltbar** nach Name, Größe, Ersparnis durch Kompression oder Datum, mit einer
@@ -74,6 +77,9 @@ zipnav app.jar/BOOT-INF/classes/application.yml        # Archiv und Pfad in eine
 # zwei Versionen vergleichen (auch ein verschachteltes Archiv mit einer Datei):
 zipnav app-1.0.jar --diff app-1.1.jar
 zipnav app.war WEB-INF/lib/core.jar --diff core-neu.jar
+
+# nur prüfen, ohne Oberfläche (Rückgabewert 0 = in Ordnung, 1 = Fehler, 2 = nicht lesbar):
+zipnav --test app.war
 ```
 
 | Taste | Funktion |
@@ -103,6 +109,7 @@ zipnav app.war WEB-INF/lib/core.jar --diff core-neu.jar
 | e | im externen Editor (`$VISUAL`/`$EDITOR`) öffnen |
 | Enter auf `.class` | Bytecode mit `javap -c -p` anzeigen; nochmal Enter zurück zur Übersicht |
 | a | Archiv-Info: Zahlen zum geöffneten Archiv; dort bearbeitet k den Archivkommentar (Strg+S übernimmt) |
+| t | das ganze Archiv prüfen (Prüfsummen, auch verschachtelt); Enter springt zum Problem |
 | o / O | Sortierung wechseln (Name, Größe, Ersparnis, Datum) / umkehren; auch per Klick auf den Spaltenkopf |
 | / | Liste filtern |
 | s, Strg+F | im ganzen Archiv suchen (Dateinamen und Inhalte) |
